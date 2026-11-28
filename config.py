@@ -39,11 +39,11 @@ WHISPER_COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_BEAM_SIZE = int(os.environ.get("WHISPER_BEAM_SIZE", "3"))
 # Uit: de korte, hoge stem van Mickey wordt anders als geluidseffect weggeknipt.
 WHISPER_VAD_FILTER = _env_flag("WHISPER_VAD_FILTER", False)
-# Alleen stijl en de cue. Geen concrete zelfstandige naamwoorden: Whisper
-# hallucineert die anders als codewoord bij muziek of onverstaanbare audio.
+# Alleen de twee vaste promo-zinnen. Geen voorbeeldwoord (Fantasie, Parijs,
+# Kasteel, Toveren): Whisper vult dat anders in bij ruis of muziek.
 WHISPER_INITIAL_PROMPT = os.environ.get(
     "WHISPER_INITIAL_PROMPT",
-    "Sky Radio Disney actie. Vandaag is dat codewoord:",
+    "Vandaag is dat codewoord. Ga naar de Sky App of skyradio.nl en vul daar dit codewoord in.",
 )
 # Streng tegen verzinsels. Een segment onder deze avg_logprob telt niet mee.
 WHISPER_NO_SPEECH_THRESHOLD = 0.6

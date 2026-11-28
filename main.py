@@ -479,6 +479,20 @@ def send_test_notification() -> None:
     send_ntfy(title, body)
 
 
+def should_relay(day: date, verified: bool) -> bool:
+    """Volgende runner zolang het woord niet 2/2 is en deze luisterdag nog open is.
+
+    Dat loopt tot en met 24 december 2026, ook als deze run eerder stopte
+    door een stream-onderbreking.
+    """
+    if verified:
+        return False
+    now = config.now_amsterdam()
+    if not config.in_campaign(now):
+        return False
+    return now < config.end_of_listening_day(day) - timedelta(minutes=2)
+
+
 def set_relay(enabled: bool) -> None:
     output = os.environ.get("GITHUB_OUTPUT")
     value = "true" if enabled else "false"
@@ -1024,11 +1038,26 @@ def main(argv: list[str] | None = None) -> int:
         if existing:
             log.info("Eerder opgeslagen kandidaten voor %s: %s", day.isoformat(), existing)
 
-        reason = listen(state, day)
-        if reason == "budget":
-            relay = config.now_amsterdam() < config.end_of_listening_day(day) - timedelta(minutes=2)
-        else:
+        interrupted = False
+        try:
+            reason = listen(state, day)
+        except Exception:
+            log.exception(
+                "Luisteren gestopt door een fout. Estafette gaat door als het codewoord nog niet 2/2 is."
+            )
+            interrupted = True
+            reason = "interrupted"
+        verified = bool((state.get(day.isoformat()) or {}).get("verified"))
+        if verified or reason == "end_of_day":
             relay = False
+        else:
+            relay = should_relay(day, verified)
+            if relay and interrupted:
+                log.info(
+                    "Run stopte voortijdig zonder geverifieerd codewoord. Volgende estafette-runner start."
+                )
+        if interrupted and not relay:
+            return 1
         return 0
     except KeyboardInterrupt:
         log.info("Afgebroken.")

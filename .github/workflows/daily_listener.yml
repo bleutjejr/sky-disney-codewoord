@@ -144,8 +144,12 @@ jobs:
           path: gevonden_codewoorden.json
           key: codewoorden-v4-${{ github.run_id }}-${{ github.run_attempt }}
 
+      # Ook na een mislukte luisterstap: een stream-onderbreking mag de
+      # estafette niet afkappen zolang het codewoord van die dag niet 2/2 is.
+      # De cron (05:00 UTC = 06:00 NL) en deze overdracht lopen t/m 24 dec 2026;
+      # daarna stopt main.py zelf omdat de actieperiode voorbij is.
       - name: Start volgende estafette-runner
-        if: steps.luister.outputs.relay == 'true' && inputs.test != true
+        if: always() && steps.luister.outputs.relay == 'true' && inputs.test != true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run daily_listener.yml --ref "${{ github.ref_name }}"
