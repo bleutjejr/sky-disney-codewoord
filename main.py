@@ -265,11 +265,15 @@ def has_promo_context(text: str) -> bool:
     return False
 
 
-def promo_context_nearby(parts: list[str], index: int) -> bool:
-    """Context in dit Whisper-segment of in het direct voorafgaande of volgende."""
+def nearby_transcript(parts: list[str], index: int) -> str:
     start = max(0, index - 1)
     end = min(len(parts), index + 2)
-    return has_promo_context(collapse(" ".join(parts[start:end])))
+    return collapse(" ".join(parts[start:end]))
+
+
+def promo_context_nearby(parts: list[str], index: int) -> bool:
+    """Context in dit Whisper-segment of in het direct voorafgaande of volgende."""
+    return has_promo_context(nearby_transcript(parts, index))
 
 
 def review_transcript(nlp, text: str) -> list[tuple[str, str]]:
@@ -308,6 +312,7 @@ def blank_day() -> dict:
         "phrases": [],
         "candidates": [],
         "unresolved_alerts": [],
+        "candidate_alert_attempted": False,
     }
 
 
@@ -342,6 +347,7 @@ def ensure_day(state: dict, day: date) -> dict:
     current.setdefault("phrases", [])
     current.setdefault("candidates", [])
     current.setdefault("unresolved_alerts", [])
+    current.setdefault("candidate_alert_attempted", bool(current["candidates"]))
     return current
 
 
@@ -706,6 +712,7 @@ def register_hearing(
             bucket["candidates"].append(candidate)
             ratio = 1.0
         last = candidate["hearings"][-1] if candidate["hearings"] else None
+        too_close = False
         if last is not None:
             previous = datetime.fromisoformat(last["at"])
             gap = heard_at - previous
@@ -715,18 +722,19 @@ def register_hearing(
                     candidate["word"],
                     int(gap.total_seconds()),
                 )
-                if candidate.get("preliminary_notified"):
+                if (
+                    candidate.get("preliminary_alert_attempted")
+                    or candidate.get("preliminary_notified")
+                    or bucket.get("candidate_alert_attempted")
+                ):
                     return False
                 display = candidate["word"]
                 phrase = candidate["hearings"][0]["phrase"]
                 first_time = True
                 confirmed = False
                 phrases = [phrase]
-            else:
-                first_time = False
-        else:
-            first_time = False
-        if last is None or first_time is False:
+                too_close = True
+        if not too_close:
             candidate["hearings"].append(
                 {
                     "at": heard_at.isoformat(timespec="seconds"),
@@ -745,8 +753,17 @@ def register_hearing(
                 bucket["verified_at"] = heard_at.isoformat(timespec="seconds")
                 bucket["notified"] = False
                 bucket["phrases"] = phrases
-            first_time = count == 1 and not candidate.get("preliminary_notified")
-            save_state(state)
+            first_time = (
+                count == 1
+                and not candidate.get("preliminary_alert_attempted")
+                and not candidate.get("preliminary_notified")
+                and not bucket.get("candidate_alert_attempted")
+            )
+        if first_time:
+            candidate["preliminary_alert_attempted"] = True
+            bucket["candidate_alert_attempted"] = True
+        save_state(state)
+        if not too_close:
             log.info(
                 "Kandidaat '%s' gehoord als '%s' (ratio %.2f), telling %s/%s. Zin: %s",
                 display,
@@ -825,7 +842,7 @@ def process_loop(
                 if not promo_context_nearby(parts, index):
                     log.info("Segment zonder promo-context genegeerd: %s", collapse(part))
                     continue
-                for word, phrase in review_transcript(nlp, part):
+                for word, phrase in review_transcript(nlp, nearby_transcript(parts, index)):
                     if register_hearing(state, day, word, phrase, heard_at):
                         verified_now = True
                         break
@@ -980,6 +997,15 @@ def retry_pending_notification(state: dict, day: date) -> None:
     save_state(state)
 
 
+def retry_pending_notifications(state: dict, exclude_day: date) -> None:
+    for key, bucket in list(state.items()):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", key) or key == exclude_day.isoformat():
+            continue
+        if not isinstance(bucket, dict) or not bucket.get("verified") or bucket.get("notified"):
+            continue
+        retry_pending_notification(state, date.fromisoformat(key))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Vang het Disney-codewoord van Sky Radio.")
     parser.add_argument(
@@ -1009,6 +1035,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.test:
             send_test_notification()
             return 0
+
+        retry_pending_notifications(state, now.date())
 
         if not config.in_campaign(now):
             start, end = config.campaign_bounds()
