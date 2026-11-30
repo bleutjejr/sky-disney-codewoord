@@ -52,15 +52,17 @@ WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4
 WHISPER_MIN_AVG_LOGPROB = -1.0
 
 SEGMENT_SECONDS = int(os.environ.get("SEGMENT_SECONDS", "45"))
-# 45s opname, elke 35s een nieuwe start. De 10s overlap dekt de overgang
-# van de presentator naar de stem van Mickey.
+# 45s opname, elke 35s een nieuwe start. De laatste 10 seconden zitten ook
+# in de volgende chunk (meer dan 8), zodat een promo niet tussen twee
+# opnames doormidden wordt gesneden.
 OVERLAP_SECONDS = int(os.environ.get("OVERLAP_SECONDS", "10"))
 # Iets onder de 330 minuten, zodat afronden en de cache-stap binnen de job-timeout passen.
 RUN_BUDGET_SECONDS = int(os.environ.get("RUN_BUDGET_SECONDS", str(325 * 60)))
 # Langer dan de 35s tussen segmentstarts. Dezelfde aankondiging in twee
 # overlappende segmenten telt één keer; een latere herhaling telt weer apart.
 MIN_CONFIRMATION_GAP_SECONDS = int(os.environ.get("MIN_CONFIRMATION_GAP_SECONDS", "60"))
-FUZZY_RATIO = float(os.environ.get("FUZZY_RATIO", "0.85"))
+# Tweede treffer: exact of SequenceMatcher >= 0.75, minstens 60 seconden later.
+FUZZY_RATIO = float(os.environ.get("FUZZY_RATIO", "0.75"))
 CONFIRMATIONS_REQUIRED = int(os.environ.get("CONFIRMATIONS_REQUIRED", "2"))
 # Zet op true om elke zin met "disney" of "codewoord" in de Actions-log te zetten.
 DEBUG_TRANSCRIPTS = _env_flag("DEBUG_TRANSCRIPTS", False)
@@ -73,21 +75,6 @@ KEYWORDS = (
     "kerstcodewoord",
 )
 
-# Een kandidaat telt alleen als het Whisper-segment zelf, of het segment
-# direct ervoor of erna, minstens één van deze promo-woorden bevat.
-# Losse muziek-hallucinaties (Warschau, Kalk) hebben die context niet.
-PROMO_CONTEXT = (
-    "sky",
-    "app",
-    "skyradio",
-    "disney",
-    "disneyland",
-    "actie",
-    "vul",
-    "veel",
-    "iedere dag",
-)
-
 # Eenmalige breuk met de Actions-cache. Epoch 4 wist 2026-11-28 (Zang en
 # GELDERLAND) precies één keer, ook als een oudere cache toch binnenkomt.
 # De workflow zelf gebruikt cache-sleutel codewoorden-v4.
@@ -97,48 +84,112 @@ EPOCH_RESETS: dict[int, tuple[date, ...]] = {
     4: (date(2026, 11, 28),),
 }
 
-# Alleen de woordsoort. Of het een Nederlands woord is, beslist wordfreq.
-SPACY_MODEL = "nl_core_news_md"
-# zipf >= 2.5 is een gewoon Nederlands woord. Daaronder mag een fonetische
-# misser nog worden rechtgezet: 'ph' telt als f, klinkers vallen samen, en
-# die vorm moet cutoff 0.78 halen. De gewone spelling moet daarnaast nog
-# minstens 0.65 lijken, anders wordt qwerty een willekeurig Nederlands woord.
-# Photosie en Fotosie vallen zo op Fantasie; fotoserie blijft lager scoren.
-ZIPF_MIN = 2.5
-# Nederlands mag hooguit een half punt lager liggen dan Engels.
+# Elke woordsoort mag. Nederlands blijft, songtekst-Engels valt af.
+# zipf_nl >= 2.0 én zipf_nl >= zipf_en - 0.5.
+ZIPF_MIN = 2.0
 ZIPF_EN_MARGIN = 0.5
-CLOSE_CUTOFF = 0.78
-CLOSE_RAW_FLOOR = 0.65
+# Spelfouten: SequenceMatcher >= 0.78 tegen een Nederlands woord met zipf >= 3.
+ZIPF_FUZZY_MIN = 3.0
+FUZZY_LEXICON_RATIO = 0.78
 WORDFREQ_TOP_N = 25000
-CLOSE_LENGTH_DELTA = 1
 
-# Whisper-hallucinaties, Engelse songtekst en zender-/opvulwoorden.
-# "disney" staat hier bewust niet bij: dat kan zelf het codewoord zijn.
+# Namen die in het Nederlands weinig voorkomen, maar wél het codewoord kunnen zijn.
+DISNEY_NAMEN = {
+    "olaf",
+    "elsa",
+    "anna",
+    "simba",
+    "nala",
+    "mufasa",
+    "stitch",
+    "vaiana",
+    "moana",
+    "bambi",
+    "dumbo",
+    "ariel",
+    "belle",
+    "beest",
+    "aladdin",
+    "jasmine",
+    "genie",
+    "geest",
+    "woody",
+    "buzz",
+    "nemo",
+    "dory",
+    "lightning",
+    "mcqueen",
+    "ratatouille",
+    "remy",
+    "sneeuwwitje",
+    "assepoester",
+    "doornroosje",
+    "rapunzel",
+    "pinokkio",
+    "peter",
+    "pan",
+    "tinkerbell",
+    "mickey",
+    "minnie",
+    "donald",
+    "katrien",
+    "goofy",
+    "pluto",
+    "knabbel",
+    "babbel",
+    "dagobert",
+    "kwik",
+    "kwek",
+    "kwak",
+    "poeh",
+    "knorretje",
+    "teigetje",
+    "hercules",
+    "mulan",
+    "pocahontas",
+    "tarzan",
+    "scar",
+    "jafar",
+    "ursula",
+    "maleficent",
+    "cruella",
+    "hades",
+    "gaston",
+    "kapitein",
+    "haak",
+}
+
+# Alleen Nederlandse stop- en promowoorden. Engels gaat via de zipf-vergelijking.
 BLACKLIST = {
-    "gelderland",
-    "tv",
-    "ondertiteling",
-    "amara",
-    "bedankt",
-    "kijken",
-    "zang",
-    "song",
-    "music",
-    "christmas",
-    "love",
-    "sky",
-    "radio",
-    "app",
-    "disneyland",
-    "codewoord",
     "vandaag",
+    "is",
+    "dat",
+    "het",
+    "de",
+    "een",
+    "in",
     "ga",
     "naar",
     "vul",
     "veel",
     "vol",
     "daar",
-    "in",
+    "dit",
+    "er",
+    "nieuw",
+    "sky",
+    "radio",
+    "skyradio",
+    "app",
+    "disneyland",
+    "codewoord",
+    "zang",
+    "tv",
+    "gelderland",
+    "ondertiteling",
+    "amara",
+    "bedankt",
+    "kijken",
 }
 
 

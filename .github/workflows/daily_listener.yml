@@ -49,12 +49,11 @@ jobs:
       - name: ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      # spaCy en wordfreq komen via pip in dezelfde cache als requirements.txt.
+      # wordfreq vergelijkt Nederlands met Engels. spaCy wordt niet gebruikt.
       - name: Dependencies
         run: |
           pip install -r requirements.txt
-          python -m spacy download nl_core_news_md
-          python -c "import spacy; from wordfreq import zipf_frequency; spacy.load('nl_core_news_md'); print('wordfreq gereed', zipf_frequency('fantasie', 'nl'))"
+          python -c "from wordfreq import zipf_frequency; print('wordfreq gereed', zipf_frequency('fantasie', 'nl'), zipf_frequency('love', 'en'))"
 
       - name: Cache Whisper-model
         uses: actions/cache@v4

@@ -2,12 +2,13 @@
 """Luister naar Sky Radio en bevestig het Disney-codewoord van de dag.
 
 De opname loopt in segmenten van 45 seconden met 10 seconden overlap
-(elke 35 seconden een nieuwe start). Het codewoord is het losse woord direct
-na een van de twee promo's, en telt alleen als het één Nederlands zelfstandig
-naamwoord is. Daarnaast moet het Whisper-segment zelf, of het segment direct
-ervoor of erna, promo-context bevatten. Een kandidaat is pas geverifieerd
-nadat hij twee keer onafhankelijk is gehoord (fuzzy-drempel 0.85, minimale
-tussenpauze 60 seconden).
+(elke 35 seconden een nieuwe start). Alle Whisper-segmenten van één chunk
+worden eerst aan elkaar geplakt. Het woord direct na de promo is een
+kandidaat als het Nederlands is, een Disney-naam, of een duidelijke
+spelfout van een Nederlands woord. Engelse songtekst en stopwoorden vallen
+af. Elke nieuwe kandidaat gaat meteen als lage prioriteit naar ntfy. Na een
+tweede treffer (exact of SequenceMatcher >= 0.75, minstens 60 seconden
+later) volgt de hoge prioriteit en stopt de dag.
 """
 
 from __future__ import annotations
@@ -32,17 +33,16 @@ import config
 
 log = logging.getLogger("codewoord")
 
-# Het eerstvolgende losse woord direct na de twee promo-varianten.
-# Whisper schrijft "vul" soms als "veel" of "vol".
+# Het eerstvolgende woord van minstens 3 letters na de twee promo-varianten.
+# Whisper schrijft "vul" soms als "veel" of "vol", en "dat" soms als "het".
 PATTERN_DAT = re.compile(
-    r"(?:vandaag\s+is\s+)?dat\s+codewoord[.,:!?\s]+([a-zA-ZÀ-ÿ-]+)",
+    r"(?:vandaag\s+is\s+)?(?:dat|het)\s+codewoord[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})",
     re.IGNORECASE,
 )
 PATTERN_IN = re.compile(
-    r"(?:vul|veel|vol)?\s*daar\s+dit\s+codewoord\s+in[.,:!?\s]+([a-zA-ZÀ-ÿ-]+)",
+    r"(?:vul|veel|vol)?\s*daar\s+dit\s+codewoord\s+in[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})",
     re.IGNORECASE,
 )
-_NOUNS = frozenset({"NOUN", "PROPN"})
 
 MIN_WAV_BYTES = 44 + 16000 * 2 * 5
 STATE_LOCK = threading.Lock()
@@ -63,7 +63,6 @@ def setup_logging() -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(logging.INFO)
-    logging.getLogger("spacy").setLevel(logging.ERROR)
 
 
 def normalize_word(word: str) -> str:
@@ -78,53 +77,7 @@ def collapse(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-_DUTCH_WORDS: list[str] | None = None
-_PHONETIC_KEYS: list[str] | None = None
-_PHONETIC_WORDS: dict[str, list[str]] | None = None
-_VOWELS = set("aeiouyàáâäèéêëìíîïòóôöùúûüÿ")
-
-
-def load_nlp():
-    import spacy
-
-    dutch_words()
-    log.info("spaCy laden: %s", config.SPACY_MODEL)
-    return spacy.load(config.SPACY_MODEL)
-
-
-def dutch_words() -> list[str]:
-    global _DUTCH_WORDS, _PHONETIC_KEYS, _PHONETIC_WORDS
-    if _DUTCH_WORDS is None:
-        from wordfreq import top_n_list
-
-        seen: set[str] = set()
-        words: list[str] = []
-        for word in top_n_list("nl", config.WORDFREQ_TOP_N):
-            key = normalize_word(word)
-            if not key or not key.isalpha() or key in seen:
-                continue
-            seen.add(key)
-            words.append(key)
-        _DUTCH_WORDS = words
-        grouped: dict[str, list[str]] = {}
-        for word in words:
-            grouped.setdefault(phonetic_key(word), []).append(word)
-        _PHONETIC_WORDS = grouped
-        _PHONETIC_KEYS = list(grouped)
-        log.info("Nederlandse woordenlijst geladen: %s woorden.", len(words))
-    return _DUTCH_WORDS
-
-
-def phonetic_key(word: str) -> str:
-    """Vorm waarin een hoge stem 'Fantasie' als Photosie of Fotosie kan klinken."""
-    folded = word.casefold().replace("ph", "f")
-    out: list[str] = []
-    for char in folded:
-        piece = "a" if char in _VOWELS else char
-        if out and out[-1] == piece:
-            continue
-        out.append(piece)
-    return "".join(out)
+_STRONG_WORDS: dict[str, list[str]] = {}
 
 
 def _display_word(raw: str) -> str:
@@ -145,97 +98,95 @@ def _zipf(word: str, lang: str) -> float:
     return zipf_frequency(word, lang)
 
 
-def _dutch_enough(key: str) -> bool:
-    """Nederlands is hoger, of hooguit ZIPF_EN_MARGIN lager, dan Engels."""
-    if key == "disney":
-        return True
-    return _zipf(key, "nl") + config.ZIPF_EN_MARGIN >= _zipf(key, "en")
+def _strong_words(lang: str) -> list[str]:
+    """Veelvoorkomende woorden (zipf >= 3) om spelfouten tegen te leggen."""
+    cached = _STRONG_WORDS.get(lang)
+    if cached is not None:
+        return cached
+    from wordfreq import top_n_list
+
+    seen: set[str] = set()
+    words: list[str] = []
+    for word in top_n_list(lang, config.WORDFREQ_TOP_N):
+        key = normalize_word(word)
+        if len(key) < 3 or not key.isalpha() or key in seen:
+            continue
+        zipf_here = _zipf(key, lang)
+        if zipf_here < config.ZIPF_FUZZY_MIN:
+            continue
+        # Een correctie moet zelf Nederlands zijn, niet een Engels leenwoord
+        # dat toevallig vaak in Nederlandse tekst staat (love, night, time).
+        if lang == "nl" and zipf_here < _zipf(key, "en") - config.ZIPF_EN_MARGIN:
+            continue
+        seen.add(key)
+        words.append(key)
+    _STRONG_WORDS[lang] = words
+    log.info("Woordenlijst %s geladen: %s woorden (zipf >= %s).", lang, len(words), config.ZIPF_FUZZY_MIN)
+    return words
 
 
-def _is_noun(nlp, word: str) -> bool:
-    doc = nlp(word)
-    tokens = [token for token in doc if not token.is_space and not token.is_punct]
-    return len(tokens) == 1 and tokens[0].pos_ in _NOUNS
+def _best_fuzzy(key: str, lexicon: list[str], *, skip_self: bool) -> tuple[str | None, float]:
+    hits = get_close_matches(key, lexicon, n=5, cutoff=config.FUZZY_LEXICON_RATIO)
+    best_word: str | None = None
+    best_ratio = 0.0
+    for hit in hits:
+        if skip_self and hit == key:
+            continue
+        ratio = SequenceMatcher(None, key, hit).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_word = hit
+    if best_word is None or best_ratio < config.FUZZY_LEXICON_RATIO:
+        return None, 0.0
+    return best_word, best_ratio
 
 
-def _close_dutch_words(key: str) -> list[str]:
-    dutch_words()
-    spoken = phonetic_key(key)
-    surface = key.casefold().replace("ph", "f")
-    hits = get_close_matches(spoken, _PHONETIC_KEYS or [], n=8, cutoff=config.CLOSE_CUTOFF)
-    if not hits:
-        return []
-    scored: list[tuple[float, float, str]] = []
-    for code in hits:
-        phonetic = SequenceMatcher(None, spoken, code).ratio()
-        for word in (_PHONETIC_WORDS or {}).get(code, ()):
-            if word == key or abs(len(word) - len(key)) > config.CLOSE_LENGTH_DELTA:
-                continue
-            if SequenceMatcher(None, surface, word).ratio() < config.CLOSE_RAW_FLOOR:
-                continue
-            scored.append((phonetic, _zipf(word, "nl"), word))
-    scored.sort(key=lambda item: (-item[0], -item[1]))
-    return [word for _phonetic, _zipf_nl, word in scored]
+def judge_word(raw: str) -> tuple[bool, str, str]:
+    """Keur één geëxtraheerd woord. Elke woordsoort mag; Engels valt af.
 
-
-def judge_word(nlp, raw: str) -> tuple[bool, str, str]:
-    """Controleer één geëxtraheerd woord.
-
-    Geeft (geldig, weergave, logregel na de zin).
+    Geeft (geldig, weergave, logregel na de zin). Een spelfout wordt
+    gecorrigeerd naar het Nederlandse woord, zodat de melding de vorm toont
+    die je intoetst.
     """
     word = _display_word(raw)
     key = normalize_word(word)
-    if not key:
-        return False, word, "geëxtraheerd: — | afgewezen: geen zelfstandig naamwoord"
+    if len(key) < 3:
+        return False, word, f"geëxtraheerd: {word or '—'} | afgewezen: te kort"
     if key in config.BLACKLIST:
         return False, word, f"geëxtraheerd: {word} | afgewezen: blacklist"
-    if key == "disney":
-        return True, word, f"geëxtraheerd: {word} | geaccepteerd"
-    if _zipf(key, "nl") >= config.ZIPF_MIN:
-        if not _is_noun(nlp, word):
-            return False, word, f"geëxtraheerd: {word} | afgewezen: geen zelfstandig naamwoord"
-        if not _dutch_enough(key):
-            return False, word, f"geëxtraheerd: {word} | afgewezen: Engels woord"
-        return True, word, f"geëxtraheerd: {word} | geaccepteerd"
+    if key in config.DISNEY_NAMEN:
+        return True, word, f"geëxtraheerd: {word} | geaccepteerd: disney-naam"
 
-    noun_failure = False
-    language_failure = False
-    for match in _close_dutch_words(key):
-        if match in config.BLACKLIST:
-            continue
-        if not _is_noun(nlp, match):
-            noun_failure = True
-            continue
-        if not _dutch_enough(match):
-            language_failure = True
-            continue
-        display = _match_case(word, match)
+    zipf_nl = _zipf(key, "nl")
+    zipf_en = _zipf(key, "en")
+    if zipf_nl >= config.ZIPF_MIN and zipf_nl >= zipf_en - config.ZIPF_EN_MARGIN:
         return (
             True,
-            display,
-            f"geëxtraheerd: {word} -> gecorrigeerd naar: {display} | geaccepteerd",
+            word,
+            f"geëxtraheerd: {word} | geaccepteerd: Nederlands (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
         )
-    if language_failure:
-        reason = "afgewezen: Engels woord"
-    elif noun_failure:
-        reason = "afgewezen: geen zelfstandig naamwoord"
-    else:
-        reason = "afgewezen: geen Nederlands woord"
-    return False, word, f"geëxtraheerd: {word} | {reason}"
 
-
-def _sentence_spans(text: str) -> list[tuple[int, int, str]]:
-    spans: list[tuple[int, int, str]] = []
-    start = 0
-    for match in re.finditer(r"(?<=[.!?])\s+|\n+", text):
-        sentence = collapse(text[start:match.start()])
-        if sentence:
-            spans.append((start, match.start(), sentence))
-        start = match.end()
-    sentence = collapse(text[start:])
-    if sentence:
-        spans.append((start, len(text), sentence))
-    return spans
+    dutch, dutch_ratio = _best_fuzzy(key, _strong_words("nl"), skip_self=True)
+    if dutch is not None and dutch not in config.BLACKLIST:
+        _english, english_ratio = _best_fuzzy(key, _strong_words("en"), skip_self=False)
+        if english_ratio <= dutch_ratio:
+            display = _match_case(word, dutch)
+            return (
+                True,
+                display,
+                f"geëxtraheerd: {word} -> {display} | geaccepteerd: fuzzy {dutch_ratio:.2f}",
+            )
+        return (
+            False,
+            word,
+            f"geëxtraheerd: {word} | afgewezen: betere Engelse match "
+            f"(nl {dutch_ratio:.2f}, en {english_ratio:.2f})",
+        )
+    return (
+        False,
+        word,
+        f"geëxtraheerd: {word} | afgewezen: Engels of onbekend (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
+    )
 
 
 def _pattern_matches(text: str) -> list[re.Match]:
@@ -252,55 +203,43 @@ def _pattern_matches(text: str) -> list[re.Match]:
     return found
 
 
-def has_promo_context(text: str) -> bool:
-    """True als de tekst een promo-woord bevat, los van de codewoord-zin."""
-    folded = text.casefold()
-    for term in config.PROMO_CONTEXT:
-        if " " in term:
-            if term.casefold() in folded:
-                return True
-            continue
-        if re.search(rf"(?<!\w){re.escape(term.casefold())}s?(?!\w)", folded):
-            return True
-    return False
+def joined_transcript(parts: list[str]) -> str:
+    """Plak alle Whisper-segmenten van één audio-chunk aan elkaar."""
+    return collapse(" ".join(part for part in parts if part))
 
 
-def nearby_transcript(parts: list[str], index: int) -> str:
-    start = max(0, index - 1)
-    end = min(len(parts), index + 2)
-    return collapse(" ".join(parts[start:end]))
+def _phrase_for_match(text: str, match: re.Match) -> str:
+    """Zin die het hele patroon dekt, ook als het woord na een punt staat."""
+    left = 0
+    for boundary in re.finditer(r"[.!?]\s+", text[: match.start()]):
+        left = boundary.end()
+    tail = re.search(r"[.!?]", text[match.end() :])
+    right = match.end() + tail.end() if tail else len(text)
+    return collapse(text[left:right])
 
 
-def promo_context_nearby(parts: list[str], index: int) -> bool:
-    """Context in dit Whisper-segment of in het direct voorafgaande of volgende."""
-    return has_promo_context(nearby_transcript(parts, index))
-
-
-def review_transcript(nlp, text: str) -> list[tuple[str, str]]:
-    """Log elke zin met 'codewoord' en geef de geaccepteerde (woord, zin)-paren."""
-    spans = _sentence_spans(text)
-    if not spans and "codewoord" in text.casefold():
-        spans = [(0, len(text), collapse(text))]
+def review_transcript(text: str) -> list[tuple[str, str]]:
+    """Log elke treffer en geef de geaccepteerde (woord, zin)-paren."""
+    text = collapse(text)
+    if "codewoord" not in text.casefold():
+        return []
     matches = _pattern_matches(text)
+    if not matches:
+        log.info("Tekst: %s | geëxtraheerd: — | afgewezen: geen woord na het patroon", text)
+        return []
     accepted: list[tuple[str, str]] = []
-    for start, end, sentence in spans:
-        if "codewoord" not in sentence.casefold():
+    seen_words: set[str] = set()
+    for match in matches:
+        raw = match.group(1)
+        key = normalize_word(raw)
+        if not key or key in seen_words:
             continue
-        sentence_matches = [match for match in matches if start <= match.start() < end]
-        if not sentence_matches:
-            log.info("Zin: %s | geëxtraheerd: — | afgewezen: geen woord na het patroon", sentence)
-            continue
-        seen_words: set[str] = set()
-        for match in sentence_matches:
-            raw = match.group(1)
-            key = normalize_word(raw)
-            if key in seen_words:
-                continue
-            seen_words.add(key)
-            ok, word, detail = judge_word(nlp, raw)
-            log.info("Zin: %s | %s", sentence, detail)
-            if ok:
-                accepted.append((word, sentence))
+        seen_words.add(key)
+        phrase = _phrase_for_match(text, match)
+        ok, word, detail = judge_word(raw)
+        log.info("Zin: %s | %s", phrase, detail)
+        if ok:
+            accepted.append((word, phrase))
     return accepted
 
 
@@ -312,7 +251,6 @@ def blank_day() -> dict:
         "phrases": [],
         "candidates": [],
         "unresolved_alerts": [],
-        "candidate_alert_attempted": False,
     }
 
 
@@ -347,7 +285,6 @@ def ensure_day(state: dict, day: date) -> dict:
     current.setdefault("phrases", [])
     current.setdefault("candidates", [])
     current.setdefault("unresolved_alerts", [])
-    current.setdefault("candidate_alert_attempted", bool(current["candidates"]))
     return current
 
 
@@ -448,7 +385,7 @@ def notification_body(word: str, phrases: list[str]) -> str:
 
 
 def send_verified(word: str, phrases: list[str]) -> None:
-    title = f"🎄 Geverifieerd Disney Codewoord: {word}"
+    title = f"🎄 Geverifieerd Codewoord (2/2): {word}"
     send_ntfy(title, notification_body(word, phrases))
 
 
@@ -469,14 +406,14 @@ def notify_saved_codeword(word: str, phrases: list[str]) -> bool:
 
 
 def send_candidate_alert(word: str, phrase: str) -> None:
-    """Lage-prioriteit melding bij de eerste geldige treffer."""
+    """Lage-prioriteit melding bij elke nieuwe kandidaat. Geen daglimiet."""
     title = f"🔎 Kandidaat (1/2): {word}"
     send_ntfy(title, phrase.strip() + "\n", tags="mag,radio", priority="low")
 
 
 def send_test_notification() -> None:
     word = "TEST"
-    title = f"🎄 Geverifieerd Disney Codewoord: {word}"
+    title = f"🎄 Geverifieerd Codewoord (2/2): {word}"
     body = (
         f"{word}\n\n"
         "1. Dit is een test van de ntfy-notificatie. Er is niet naar Sky Radio geluisterd.\n\n"
@@ -722,11 +659,7 @@ def register_hearing(
                     candidate["word"],
                     int(gap.total_seconds()),
                 )
-                if (
-                    candidate.get("preliminary_alert_attempted")
-                    or candidate.get("preliminary_notified")
-                    or bucket.get("candidate_alert_attempted")
-                ):
+                if candidate.get("preliminary_alert_attempted") or candidate.get("preliminary_notified"):
                     return False
                 display = candidate["word"]
                 phrase = candidate["hearings"][0]["phrase"]
@@ -757,11 +690,9 @@ def register_hearing(
                 count == 1
                 and not candidate.get("preliminary_alert_attempted")
                 and not candidate.get("preliminary_notified")
-                and not bucket.get("candidate_alert_attempted")
             )
         if first_time:
             candidate["preliminary_alert_attempted"] = True
-            bucket["candidate_alert_attempted"] = True
         save_state(state)
         if not too_close:
             log.info(
@@ -809,7 +740,6 @@ def process_loop(
     fatal: list[BaseException],
 ) -> None:
     try:
-        nlp = load_nlp()
         model = load_model()
     except Exception as exc:
         fatal.append(exc)
@@ -832,21 +762,14 @@ def process_loop(
             except Exception:
                 log.exception("Transcriptie van %s mislukt.", path.name)
                 continue
-            if not any("codewoord" in part.casefold() for part in parts):
+            text = joined_transcript(parts)
+            if "codewoord" not in text.casefold():
                 continue
             heard_at = item["started"]
             verified_now = False
-            for index, part in enumerate(parts):
-                if "codewoord" not in part.casefold():
-                    continue
-                if not promo_context_nearby(parts, index):
-                    log.info("Segment zonder promo-context genegeerd: %s", collapse(part))
-                    continue
-                for word, phrase in review_transcript(nlp, nearby_transcript(parts, index)):
-                    if register_hearing(state, day, word, phrase, heard_at):
-                        verified_now = True
-                        break
-                if verified_now:
+            for word, phrase in review_transcript(text):
+                if register_hearing(state, day, word, phrase, heard_at):
+                    verified_now = True
                     break
             if verified_now:
                 verified.set()

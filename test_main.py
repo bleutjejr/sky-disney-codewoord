@@ -11,7 +11,7 @@ class RegisterHearingTests(unittest.TestCase):
         self.save_state.start()
         self.addCleanup(self.save_state.stop)
 
-    def test_candidate_alert_is_attempted_only_once_per_day(self):
+    def test_each_unique_candidate_is_alerted_once(self):
         state = {}
         day = date(2026, 11, 29)
         heard_at = datetime(2026, 11, 29, 10, tzinfo=timezone.utc)
@@ -30,8 +30,9 @@ class RegisterHearingTests(unittest.TestCase):
                 heard_at + timedelta(seconds=35),
             )
 
-        self.assertEqual(alert.call_count, 1)
-        self.assertTrue(state[day.isoformat()]["candidate_alert_attempted"])
+        self.assertEqual(alert.call_count, 2)
+        attempted = [item["preliminary_alert_attempted"] for item in state[day.isoformat()]["candidates"]]
+        self.assertEqual(attempted, [True, True])
 
     def test_pending_previous_day_notification_is_retried(self):
         yesterday = date(2026, 11, 28)
@@ -58,17 +59,40 @@ class RegisterHearingTests(unittest.TestCase):
 
 
 class TranscriptSegmentTests(unittest.TestCase):
-    def test_codeword_in_next_whisper_segment_is_extracted(self):
+    def test_codeword_split_across_whisper_segments_is_extracted(self):
         parts = ["Vandaag is dat", "codewoord.", "Fantasie"]
-        text = main.nearby_transcript(parts, 1)
+        accepted = main.review_transcript(main.joined_transcript(parts))
 
-        with patch(
-            "main.judge_word",
-            return_value=(True, "Fantasie", "geëxtraheerd: Fantasie | geaccepteerd"),
-        ):
-            accepted = main.review_transcript(None, text)
+        self.assertEqual(accepted[0][0], "Fantasie")
+        self.assertIn("codewoord", accepted[0][1].casefold())
+        self.assertIn("Fantasie", accepted[0][1])
 
-        self.assertEqual(accepted, [("Fantasie", "Vandaag is dat codewoord.")])
+    def test_het_pattern_keeps_word_and_stopword_is_dropped(self):
+        self.assertEqual(main.review_transcript("Vandaag is dat codewoord vandaag."), [])
+        accepted = main.review_transcript("Luister. Vandaag is het codewoord: Toveren.")
+        self.assertEqual(accepted[0][0], "Toveren")
+        self.assertIn("Toveren", accepted[0][1])
+
+
+class WordValidationTests(unittest.TestCase):
+    def test_dutch_words_and_disney_names_pass(self):
+        for raw in ("kasteel", "toveren", "magie", "park", "film", "Olaf", "Elsa"):
+            ok, word, detail = main.judge_word(raw)
+            self.assertTrue(ok, detail)
+            self.assertEqual(word.casefold(), raw.casefold())
+
+    def test_english_lyrics_are_rejected(self):
+        for raw in ("love", "night", "and", "you", "time"):
+            ok, _word, detail = main.judge_word(raw)
+            self.assertFalse(ok, detail)
+
+    def test_close_dutch_typo_is_corrected_and_english_typo_is_not(self):
+        ok, word, detail = main.judge_word("kastel")
+        self.assertTrue(ok, detail)
+        self.assertEqual(word.casefold(), "kasteel")
+
+        ok, _word, detail = main.judge_word("lovve")
+        self.assertFalse(ok, detail)
 
 
 if __name__ == "__main__":
