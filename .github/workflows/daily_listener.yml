@@ -2,9 +2,9 @@ name: Disney-codewoord Sky Radio
 
 on:
   schedule:
-    # 06:00 Europe/Amsterdam. De hele actieperiode (27 nov t/m 24 dec 2026)
-    # valt in de wintertijd: CET is UTC+1, dus 05:00 UTC.
-    - cron: "0 5 * * *"
+    # 06:05 Europe/Amsterdam. De hele actieperiode (27 nov t/m 24 dec 2026)
+    # valt in de wintertijd: CET is UTC+1, dus 05:05 UTC. Vermijd de piek op het uur.
+    - cron: "5 5 * * *"
   workflow_dispatch:
     inputs:
       test:
@@ -145,7 +145,7 @@ jobs:
 
       # Ook na een mislukte luisterstap: een stream-onderbreking mag de
       # estafette niet afkappen zolang het codewoord van die dag niet 2/2 is.
-      # De cron (05:00 UTC = 06:00 NL) en deze overdracht lopen t/m 24 dec 2026;
+      # De cron (05:05 UTC = 06:05 NL) en deze overdracht lopen t/m 24 dec 2026;
       # daarna stopt main.py zelf omdat de actieperiode voorbij is.
       - name: Start volgende estafette-runner
         if: always() && steps.luister.outputs.relay == 'true' && inputs.test != true
