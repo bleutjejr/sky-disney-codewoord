@@ -2,10 +2,14 @@ name: Disney-codewoord Sky Radio
 
 on:
   schedule:
-    # Meerdere pogingen vóór en rond 06:00 Europe/Amsterdam (CET = UTC+1).
-    # GitHub kan geplande runs missen; de guard voorkomt dubbele luisteraars.
-    - cron: "25,35,45,55 4 * * *"
-    - cron: "5 5 * * *"
+    # Start net vóór 06:00 Europe/Amsterdam (CET = UTC+1); --wait-until-start wacht
+    # stipt tot 06:00:00 NL. Extra herpogingen en vangnetten door de dag heen vangen
+    # gemiste/vertraagde GitHub-crons of een onderbroken estafette automatisch op.
+    - cron: "53 4 * * *"
+    - cron: "3 5 * * *"
+    - cron: "18 5 * * *"
+    - cron: "42 5 * * *"
+    - cron: "17 6,8,10,12,14,16,18 * * *"
   workflow_dispatch:
     inputs:
       test:
@@ -24,11 +28,6 @@ on:
         type: boolean
         default: false
 
-# Eén luisteraar tegelijk. Een estafette-run wacht tot de vorige job klaar is.
-concurrency:
-  group: sky-disney-codewoord
-  cancel-in-progress: false
-
 permissions:
   contents: read
   actions: write
@@ -39,44 +38,98 @@ jobs:
     outputs:
       skip: ${{ steps.guard.outputs.skip }}
     steps:
-      - name: Controleer of er vandaag al een luisterrun is gestart
+      - name: Controleer of er vandaag al een luisterrun actief of geslaagd is
         id: guard
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          skip=false
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            today="$(TZ=Europe/Amsterdam date +%F)"
-            runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/daily_listener.yml/runs?per_page=100")"
-            while IFS= read -r run; do
-              run_id="$(jq -r '.id' <<< "$run")"
-              status="$(jq -r '.status' <<< "$run")"
-              if [ "$status" = "queued" ] || [ "$status" = "in_progress" ]; then
-                skip=true
-                break
-              fi
-              if [ "$status" = "completed" ] \
-                && [ "$(jq -r '.event' <<< "$run")" = "schedule" ] \
-                && [ "$(jq -r '.conclusion' <<< "$run")" = "success" ]; then
-                listener_succeeded="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
-                  --jq 'any(.jobs[]; .name == "luister" and .conclusion == "success")')"
-                if [ "$listener_succeeded" = "true" ]; then
-                  skip=true
-                  break
-                fi
-              fi
-            done < <(jq -c --arg today "$today" --argjson current "$GITHUB_RUN_ID" \
-              '.workflow_runs[] | select(.id != $current and (.created_at | startswith($today)))' \
-              <<< "$runs")
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          if [ "$skip" = true ]; then
-            echo "Een eerdere run is nog actief of heeft vandaag succesvol geluisterd; deze poging wordt overgeslagen."
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from datetime import date, datetime
+          from zoneinfo import ZoneInfo
+
+          tz = ZoneInfo("Europe/Amsterdam")
+          now_nl = datetime.now(tz)
+          today = now_nl.date()
+          output_path = os.environ["GITHUB_OUTPUT"]
+
+          def finish(skip: bool, reason: str) -> None:
+              print(reason)
+              with open(output_path, "a", encoding="utf-8") as handle:
+                  handle.write(f"skip={'true' if skip else 'false'}\n")
+              raise SystemExit(0)
+
+          if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+              finish(False, "Handmatige of estafette-run: schedule_guard slaat niet over.")
+
+          if not (date(2026, 11, 27) <= today <= date(2026, 12, 24)):
+              finish(True, f"Datum {today} valt buiten de actieperiode (2026-11-27 t/m 2026-12-24).")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          current_id = int(os.environ["GITHUB_RUN_ID"])
+
+          def gh_json(endpoint: str) -> dict:
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          runs = gh_json(
+              f"repos/{repo}/actions/workflows/daily_listener.yml/runs?per_page=50"
+          ).get("workflow_runs", [])
+
+          active_statuses = {"queued", "in_progress", "waiting", "pending", "requested"}
+          today_completed: list[dict] = []
+
+          for run in runs:
+              run_id = int(run["id"])
+              if run_id == current_id:
+                  continue
+              status = run.get("status", "")
+              if status in active_statuses:
+                  # Voorkom dat twee gelijktijdige schedule_guards elkaar blokkeren:
+                  # een oudere run, een workflow_dispatch of een actieve luister-job wint altijd.
+                  if run.get("event") != "schedule" or run_id < current_id:
+                      finish(True, f"Er is al een actieve run ({run_id}, {status}).")
+                  jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50").get("jobs", [])
+                  if any(j.get("name") == "luister" and j.get("status") in active_statuses for j in jobs):
+                      finish(True, f"Er draait al een luister-job in run {run_id}.")
+                  continue
+
+              created_utc = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+              if created_utc.astimezone(tz).date() == today and status == "completed":
+                  today_completed.append(run)
+
+          # Bekijk de meest recente echte luisterrun van vandaag (negeer geskipte guards en --test runs).
+          for run in today_completed:
+              run_id = int(run["id"])
+              jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=50").get("jobs", [])
+              luister_job = next((j for j in jobs if j.get("name") == "luister"), None)
+              if luister_job is None or luister_job.get("conclusion") == "skipped":
+                  continue
+              steps = luister_job.get("steps") or []
+              warmup = next((s for s in steps if s.get("name") == "Whisper-model voorverwarmen"), None)
+              if warmup is not None and warmup.get("conclusion") == "skipped":
+                  # Dit was een --test run; telt niet als echte luisterrun.
+                  continue
+              conclusion = luister_job.get("conclusion")
+              if conclusion == "success":
+                  finish(True, f"Meest recente luisterrun van vandaag ({run_id}) is succesvol afgerond.")
+              finish(
+                  False,
+                  f"Meest recente luisterrun van vandaag ({run_id}) eindigde als '{conclusion}'; hervat.",
+              )
+
+          finish(False, f"Nog geen luisterrun voor {today}; deze geplande run mag starten.")
+          PY
 
   luister:
     needs: schedule_guard
     if: needs.schedule_guard.outputs.skip != 'true'
+    # Eén luisteraar tegelijk (op job-niveau zodat schedule_guard direct kan skippen).
+    concurrency:
+      group: sky-disney-codewoord
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 345
     steps:
@@ -170,6 +223,9 @@ jobs:
           DEBUG_TRANSCRIPTS: ${{ inputs.debug_transcripts == true && 'true' || 'false' }}
         run: |
           extra=()
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            extra+=(--wait-until-start)
+          fi
           if [ "${{ inputs.reset_today }}" = "true" ]; then
             extra+=(--reset-today)
           fi
@@ -180,7 +236,7 @@ jobs:
           fi
 
       - name: Bewaar codewoorden in de Actions-cache
-        if: always() && hashFiles('gevonden_codewoorden.json') != ''
+        if: always() && inputs.test != true && hashFiles('gevonden_codewoorden.json') != ''
         uses: actions/cache/save@v4
         with:
           path: gevonden_codewoorden.json

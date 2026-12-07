@@ -4,11 +4,11 @@
 De opname loopt in segmenten van 45 seconden met 10 seconden overlap
 (elke 35 seconden een nieuwe start). Alle Whisper-segmenten van één chunk
 worden eerst aan elkaar geplakt. Het woord direct na de promo is een
-kandidaat als het Nederlands is, een Disney-naam, of een duidelijke
-spelfout van een Nederlands woord. Engelse songtekst en stopwoorden vallen
-af. Elke nieuwe kandidaat gaat meteen als lage prioriteit naar ntfy. Na een
-tweede treffer (exact of SequenceMatcher >= 0.75, minstens 60 seconden
-later) volgt de hoge prioriteit en stopt de dag.
+kandidaat zolang het geen blacklistwoord of overduidelijke Engelse songtekst
+is; onbekende/vervormde Nederlandse woorden blijven behouden voor hoge recall.
+Elke nieuwe kandidaat gaat meteen als lage prioriteit (1/2) naar ntfy. Na een
+tweede treffer (exact of fonetische SequenceMatcher >= 0.76, minstens 60
+seconden later) volgt de hoge prioriteit (2/2) en stopt de luisterdag.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher, get_close_matches
 from pathlib import Path
@@ -33,16 +34,54 @@ import config
 
 log = logging.getLogger("codewoord")
 
-# Het eerstvolgende woord van minstens 3 letters na de twee promo-varianten.
-# Whisper schrijft "vul" soms als "veel" of "vol", en "dat" soms als "het".
+# Het eerstvolgende woord van minstens 3 letters na de promo-varianten, plus optioneel
+# een tweede woord voor gesplitste samenstellingen/verkleinwoorden ("Sprook je!", "Geerst vloo!").
+# Korte tussenwoorden ("is", "luidt", "de", "het", "een") na "codewoord" worden overgeslagen.
+_BRIDGE = r"(?:[.,:!?\s]+(?:is|luidt|de|het|een))?"
+_WORD_CAPTURE = r"[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})(?:[ \t]+([a-zA-ZÀ-ÿ-]{2,}))?"
+
 PATTERN_DAT = re.compile(
-    r"(?:vandaag\s+is\s+)?(?:dat|het)\s+codewoord[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})",
+    rf"(?:vandaag\s+is\s+)?(?:dat|het|dit)\s+(?:disney[- ]?)?codewoord(?:\s+van\s+vandaag)?{_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
 PATTERN_IN = re.compile(
-    r"(?:vul|veel|vol)?\s*daar\s+dit\s+codewoord\s+in[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})",
+    rf"(?:vul|veel|vol)?\s*daar\s+(?:dit|het|dat)\s+(?:disney[- ]?)?codewoord\s+in{_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
+PATTERN_PLAIN = re.compile(
+    rf"(?:disney[- ]?codewoord|kerstcodewoord|woord\s+van\s+vandaag){_BRIDGE}{_WORD_CAPTURE}",
+    re.IGNORECASE,
+)
+PROMO_PATTERNS = (PATTERN_DAT, PATTERN_IN, PATTERN_PLAIN)
+
+SPLIT_EXCLUDE_SECOND = {
+    "je",
+    "jij",
+    "het",
+    "de",
+    "een",
+    "is",
+    "in",
+    "op",
+    "van",
+    "dat",
+    "dit",
+    "wat",
+    "er",
+    "en",
+    "of",
+    "ga",
+    "naar",
+    "vul",
+    "veel",
+    "vol",
+    "daar",
+    "sky",
+    "radio",
+    "app",
+    "win",
+    "open",
+}
 
 MIN_WAV_BYTES = 44 + 16000 * 2 * 5
 STATE_LOCK = threading.Lock()
@@ -69,8 +108,41 @@ def normalize_word(word: str) -> str:
     return word.casefold().replace("-", "").replace("'", "").strip()
 
 
+def phonetic_key(word: str) -> str:
+    """Nederlandse fonetische sleutel om Mickey-stem-varianten bij elkaar te brengen.
+
+    Voorbeelden: Kastiel/Kasteel -> kastel, Gastiel -> gastel, Kostiel -> kostel,
+    Geerstvloed/Kerstvlo -> gerstvloet/kerstvlo.
+    """
+    text = unicodedata.normalize("NFKD", normalize_word(word))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    text = re.sub(r"[^a-z]", "", text)
+    text = text.replace("ph", "f").replace("qu", "kw").replace("ij", "ei").replace("y", "i")
+    text = re.sub(r"c(?=[eiy])", "s", text)
+    text = text.replace("c", "k")
+    text = (
+        text.replace("ie", "e")
+        .replace("ee", "e")
+        .replace("oo", "o")
+        .replace("aa", "a")
+        .replace("uu", "u")
+    )
+    text = re.sub(r"([a-z])\1+", r"\1", text)
+    if text.endswith("d"):
+        text = text[:-1] + "t"
+    elif text.endswith("b"):
+        text = text[:-1] + "p"
+    return text
+
+
 def words_similar(left: str, right: str) -> float:
-    return SequenceMatcher(None, normalize_word(left), normalize_word(right)).ratio()
+    raw_ratio = SequenceMatcher(None, normalize_word(left), normalize_word(right)).ratio()
+    phon_left = phonetic_key(left)
+    phon_right = phonetic_key(right)
+    if not phon_left or not phon_right:
+        return raw_ratio
+    phon_ratio = SequenceMatcher(None, phon_left, phon_right).ratio()
+    return max(raw_ratio, phon_ratio)
 
 
 def collapse(text: str) -> str:
@@ -78,6 +150,7 @@ def collapse(text: str) -> str:
 
 
 _STRONG_WORDS: dict[str, list[str]] = {}
+_DUTCH_PHONETIC_INDEX: dict[str, str] | None = None
 
 
 def _display_word(raw: str) -> str:
@@ -98,13 +171,27 @@ def _zipf(word: str, lang: str) -> float:
     return zipf_frequency(word, lang)
 
 
+def _is_known_dutch_or_disney(word: str) -> bool:
+    key = normalize_word(word)
+    if not key or key in config.BLACKLIST:
+        return False
+    if key in config.DISNEY_NAMEN:
+        return True
+    zipf_nl = _zipf(key, "nl")
+    zipf_en = _zipf(key, "en")
+    if zipf_en >= config.EN_REJECT_ZIPF_MIN and zipf_nl < zipf_en - config.EN_REJECT_NL_MARGIN:
+        return False
+    return zipf_nl >= config.ZIPF_MIN
+
+
 def _strong_words(lang: str) -> list[str]:
-    """Veelvoorkomende woorden (zipf >= 3) om spelfouten tegen te leggen."""
+    """Veelvoorkomende woorden om duidelijke Engelse spelfouten of fonetische NL-vormen te herkennen."""
     cached = _STRONG_WORDS.get(lang)
     if cached is not None:
         return cached
     from wordfreq import top_n_list
 
+    min_zipf = config.EN_TYPO_ZIPF_MIN if lang == "en" else config.ZIPF_FUZZY_MIN
     seen: set[str] = set()
     words: list[str] = []
     for word in top_n_list(lang, config.WORDFREQ_TOP_N):
@@ -112,17 +199,42 @@ def _strong_words(lang: str) -> list[str]:
         if len(key) < 3 or not key.isalpha() or key in seen:
             continue
         zipf_here = _zipf(key, lang)
-        if zipf_here < config.ZIPF_FUZZY_MIN:
+        if zipf_here < min_zipf:
             continue
-        # Een correctie moet zelf Nederlands zijn, niet een Engels leenwoord
-        # dat toevallig vaak in Nederlandse tekst staat (love, night, time).
-        if lang == "nl" and zipf_here < _zipf(key, "en") - config.ZIPF_EN_MARGIN:
+        if lang == "nl" and (
+            _zipf(key, "en") >= config.EN_REJECT_ZIPF_MIN
+            and zipf_here < _zipf(key, "en") - config.EN_REJECT_NL_MARGIN
+        ):
+            continue
+        if lang == "en" and _zipf(key, "nl") >= zipf_here - config.EN_REJECT_NL_MARGIN:
             continue
         seen.add(key)
         words.append(key)
     _STRONG_WORDS[lang] = words
-    log.info("Woordenlijst %s geladen: %s woorden (zipf >= %s).", lang, len(words), config.ZIPF_FUZZY_MIN)
+    log.info("Woordenlijst %s geladen: %s woorden (zipf >= %s).", lang, len(words), min_zipf)
     return words
+
+
+def _dutch_phonetic_index() -> dict[str, str]:
+    """Map van fonetische sleutel -> meest frequente Nederlandse woord (zipf >= 3.5)."""
+    global _DUTCH_PHONETIC_INDEX
+    if _DUTCH_PHONETIC_INDEX is not None:
+        return _DUTCH_PHONETIC_INDEX
+    index: dict[str, tuple[float, str]] = {}
+    for word in _strong_words("nl"):
+        if word in config.BLACKLIST:
+            continue
+        score = _zipf(word, "nl")
+        if score < 3.5:
+            continue
+        pkey = phonetic_key(word)
+        if len(pkey) < 4:
+            continue
+        existing = index.get(pkey)
+        if existing is None or score > existing[0]:
+            index[pkey] = (score, word)
+    _DUTCH_PHONETIC_INDEX = {pkey: word for pkey, (_score, word) in index.items()}
+    return _DUTCH_PHONETIC_INDEX
 
 
 def _best_fuzzy(key: str, lexicon: list[str], *, skip_self: bool) -> tuple[str | None, float]:
@@ -141,12 +253,30 @@ def _best_fuzzy(key: str, lexicon: list[str], *, skip_self: bool) -> tuple[str |
     return best_word, best_ratio
 
 
-def judge_word(raw: str) -> tuple[bool, str, str]:
-    """Keur één geëxtraheerd woord. Elke woordsoort mag; Engels valt af.
+def _exact_phonetic_dutch(word: str) -> str | None:
+    """Corrigeer alleen bij een exacte fonetische match (bijv. Kastiel/Kastel -> Kasteel).
 
-    Geeft (geldig, weergave, logregel na de zin). Een spelfout wordt
-    gecorrigeerd naar het Nederlandse woord, zodat de melding de vorm toont
-    die je intoetst.
+    Zo wordt een licht vervormd woord als Gastiel of Kostiel NOOIT vernield tot
+    een ander Nederlands woord (zoals Asiel of Koste).
+    """
+    key = normalize_word(word)
+    pkey = phonetic_key(key)
+    if len(pkey) < 4:
+        return None
+    candidate = _dutch_phonetic_index().get(pkey)
+    if candidate is None or candidate == key or candidate in config.BLACKLIST:
+        return None
+    if key[0] != candidate[0] and {key[0], candidate[0]} != {"c", "k"}:
+        return None
+    return candidate
+
+
+def judge_word(raw: str) -> tuple[bool, str, str]:
+    """Keur één geëxtraheerd woord met hoge recall.
+
+    Alleen blacklistwoorden en overduidelijke Engelse songtekstwoorden vallen af.
+    Onbekende of samengestelde Nederlandse woorden (zoals Kerstvlo, Geerstvloed,
+    Castile, Gastiel) worden behouden zodat er geen codewoord wordt gemist.
     """
     word = _display_word(raw)
     key = normalize_word(word)
@@ -159,40 +289,55 @@ def judge_word(raw: str) -> tuple[bool, str, str]:
 
     zipf_nl = _zipf(key, "nl")
     zipf_en = _zipf(key, "en")
-    if zipf_nl >= config.ZIPF_MIN and zipf_nl >= zipf_en - config.ZIPF_EN_MARGIN:
+    if zipf_en >= config.EN_REJECT_ZIPF_MIN and zipf_nl < zipf_en - config.EN_REJECT_NL_MARGIN:
+        return (
+            False,
+            word,
+            f"geëxtraheerd: {word} | afgewezen: Engels (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
+        )
+
+    if zipf_nl >= config.ZIPF_MIN:
         return (
             True,
             word,
             f"geëxtraheerd: {word} | geaccepteerd: Nederlands (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
         )
 
-    dutch, dutch_ratio = _best_fuzzy(key, _strong_words("nl"), skip_self=True)
-    if dutch is not None and dutch not in config.BLACKLIST:
-        _english, english_ratio = _best_fuzzy(key, _strong_words("en"), skip_self=False)
-        if english_ratio <= dutch_ratio:
-            display = _match_case(word, dutch)
-            return (
-                True,
-                display,
-                f"geëxtraheerd: {word} -> {display} | geaccepteerd: fuzzy {dutch_ratio:.2f}",
-            )
+    # Exacte fonetische match met een gangbaar Nederlands woord (bijv. Kastiel/Kastel -> Kasteel).
+    phonetic_hit = _exact_phonetic_dutch(word)
+    if phonetic_hit is not None:
+        display = _match_case(word, phonetic_hit)
         return (
-            False,
-            word,
-            f"geëxtraheerd: {word} | afgewezen: betere Engelse match "
-            f"(nl {dutch_ratio:.2f}, en {english_ratio:.2f})",
+            True,
+            display,
+            f"geëxtraheerd: {word} -> {display} | geaccepteerd: fonetisch Nederlands",
         )
+
+    # Wijs duidelijke spelfouten van zeer veelvoorkomende Engelse songtekstwoorden af (bijv. "lovve"),
+    # maar nooit als het woord fonetisch dicht bij een Nederlands woord zit.
+    english_hit, english_ratio = _best_fuzzy(key, _strong_words("en"), skip_self=False)
+    if english_hit is not None and _zipf(english_hit, "en") >= 5.0:
+        dutch_hit, dutch_ratio = _best_fuzzy(key, _strong_words("nl"), skip_self=True)
+        if dutch_hit is None or english_ratio > dutch_ratio:
+            return (
+                False,
+                word,
+                f"geëxtraheerd: {word} | afgewezen: Engelse spelfout ({english_hit}, {english_ratio:.2f})",
+            )
+
+    # Hoge recall: onbekende/zeldzame/vervormde woorden (zoals Kerstvlo, Geerstvloed, Castile,
+    # Gastiel, Kostiel) gewoon doorlaten zonder ze te verminken.
     return (
-        False,
+        True,
         word,
-        f"geëxtraheerd: {word} | afgewezen: Engels of onbekend (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
+        f"geëxtraheerd: {word} | geaccepteerd: ruwe kandidaat (nl {zipf_nl:.2f}, en {zipf_en:.2f})",
     )
 
 
 def _pattern_matches(text: str) -> list[re.Match]:
     found: list[re.Match] = []
     seen: set[tuple[int, int]] = set()
-    for pattern in (PATTERN_DAT, PATTERN_IN):
+    for pattern in PROMO_PATTERNS:
         for match in pattern.finditer(text):
             span = (match.start(1), match.end(1))
             if span in seen:
@@ -201,6 +346,60 @@ def _pattern_matches(text: str) -> list[re.Match]:
             found.append(match)
     found.sort(key=lambda match: match.start(1))
     return found
+
+
+def _is_hallucination_loop(text: str, match: re.Match) -> bool:
+    """Herken Whisper-herhalingsloops vlak voor de match (bijv. 5x 'vul daar dit codewoord in')."""
+    window_start = max(0, match.start(1) - 240)
+    prefix = text[window_start : match.start(1)].casefold()
+    return prefix.count("codewoord") >= 3 or prefix.count("sky app") >= 3
+
+
+def _extract_candidate_word(text: str, match: re.Match) -> str:
+    """Haal het codewoord op en voeg gesplitste woorden samen (bijv. 'Sprook je!' -> 'Sprookje')."""
+    first = _display_word(match.group(1))
+    second_raw = match.group(2)
+    if not second_raw:
+        return first
+    second = _display_word(second_raw)
+    first_key = normalize_word(first)
+    second_key = normalize_word(second)
+    if not first_key or not second_key or first_key in config.BLACKLIST:
+        return first
+
+    # Tweeledige Disney-namen (bijv. Peter Pan, Kapitein Haak) behouden als naam.
+    if first_key in config.DISNEY_NAMEN and second_key in config.DISNEY_NAMEN:
+        return f"{first} {second}"
+
+    tail = text[match.end(2) :].lstrip()
+    at_utterance_end = (
+        not tail
+        or tail[0] in ".!?;:"
+        or bool(re.match(r"^(?:ga\s+naar|open\b|sky\b|en\s+vul\b)", tail, re.IGNORECASE))
+    )
+    if not at_utterance_end:
+        return first
+
+    merged = first + second.lower()
+    merged_key = normalize_word(merged)
+    zipf_merged = _zipf(merged_key, "nl")
+    zipf_first = _zipf(first_key, "nl")
+    if (
+        second_key not in config.BLACKLIST
+        and zipf_merged >= config.ZIPF_MIN
+        and zipf_merged > zipf_first
+    ):
+        return merged
+
+    if (
+        zipf_first < 1.5
+        and first_key not in config.DISNEY_NAMEN
+        and second_key not in config.BLACKLIST
+        and second_key not in SPLIT_EXCLUDE_SECOND
+    ):
+        return merged
+
+    return first
 
 
 def joined_transcript(parts: list[str]) -> str:
@@ -221,7 +420,7 @@ def _phrase_for_match(text: str, match: re.Match) -> str:
 def review_transcript(text: str) -> list[tuple[str, str]]:
     """Log elke treffer en geef de geaccepteerde (woord, zin)-paren."""
     text = collapse(text)
-    if "codewoord" not in text.casefold():
+    if "codewoord" not in text.casefold() and "woord van vandaag" not in text.casefold():
         return []
     matches = _pattern_matches(text)
     if not matches:
@@ -230,7 +429,14 @@ def review_transcript(text: str) -> list[tuple[str, str]]:
     accepted: list[tuple[str, str]] = []
     seen_words: set[str] = set()
     for match in matches:
-        raw = match.group(1)
+        if _is_hallucination_loop(text, match):
+            log.info(
+                "Zin: %s | geëxtraheerd: %s | afgewezen: Whisper-herhalingsloop",
+                _phrase_for_match(text, match),
+                match.group(1),
+            )
+            continue
+        raw = _extract_candidate_word(text, match)
         key = normalize_word(raw)
         if not key or key in seen_words:
             continue
@@ -289,19 +495,37 @@ def ensure_day(state: dict, day: date) -> dict:
 
 
 def choose_display(hearings: list[dict]) -> str:
+    """Kies de beste weergavevorm uit de gehoorde varianten.
+
+    Een herkend Nederlands woord of Disney-naam krijgt voorrang boven een
+    fonetische/ruwe variant (bijv. Kasteel boven Castile of Gastiel).
+    """
     tally: dict[str, int] = {}
     for hearing in hearings:
         heard = hearing["heard_as"]
         tally[heard] = tally.get(heard, 0) + 1
     best = hearings[-1]["heard_as"]
-    best_score = (-1, -1)
+    best_score = (-1, -1, -1)
     for index, hearing in enumerate(hearings):
         word = hearing["heard_as"]
-        score = (tally[word], index)
+        known = 1 if _is_known_dutch_or_disney(word) else 0
+        score = (known, tally[word], index)
         if score >= best_score:
             best_score = score
             best = word
     return best
+
+
+def heard_variants(hearings: list[dict]) -> list[str]:
+    seen: set[str] = set()
+    variants: list[str] = []
+    for hearing in hearings:
+        word = hearing.get("heard_as", "").strip()
+        key = normalize_word(word)
+        if word and key not in seen:
+            seen.add(key)
+            variants.append(word)
+    return variants
 
 
 def find_candidate(candidates: list[dict], word: str) -> tuple[dict | None, float]:
@@ -376,27 +600,42 @@ def send_ntfy(
     raise RuntimeError(f"ntfy bleef falen: {last_error}") from last_error
 
 
-def notification_body(word: str, phrases: list[str]) -> str:
-    lines = [word, ""]
+def notification_body(
+    word: str,
+    phrases: list[str],
+    variants: list[str] | None = None,
+) -> str:
+    lines = [word]
+    if variants and len(variants) > 1:
+        lines.append(f"Gehoord als: {', '.join(variants)}")
+    lines.append("")
     for index, phrase in enumerate(phrases[:2], start=1):
         lines.append(f"{index}. {phrase}")
         lines.append("")
     return "\n".join(lines).strip() + "\n"
 
 
-def send_verified(word: str, phrases: list[str]) -> None:
+def send_verified(
+    word: str,
+    phrases: list[str],
+    variants: list[str] | None = None,
+) -> None:
     title = f"🎄 Geverifieerd Codewoord (2/2): {word}"
-    send_ntfy(title, notification_body(word, phrases))
+    send_ntfy(title, notification_body(word, phrases, variants))
 
 
-def notify_saved_codeword(word: str, phrases: list[str]) -> bool:
+def notify_saved_codeword(
+    word: str,
+    phrases: list[str],
+    variants: list[str] | None = None,
+) -> bool:
     """Meld een codewoord dat al in gevonden_codewoorden.json staat.
 
     Een mislukte ntfy-melding crasht het script niet: het woord blijft
     opgeslagen en een latere run probeert de melding opnieuw.
     """
     try:
-        send_verified(word, phrases)
+        send_verified(word, phrases, variants)
     except Exception:
         log.exception(
             "ntfy-melding mislukt nadat het codewoord al was opgeslagen; het script gaat door."
@@ -589,7 +828,7 @@ def load_model():
     )
 
 
-def usable_segment_text(segment) -> str | None:
+def usable_segment_text(segment, *, min_avg_logprob: float | None = None) -> str | None:
     """Tekst van een Whisper-segment, of None als de kans te laag is.
 
     De afgewezen tekst wordt niet teruggegeven en dus ook niet gelogd.
@@ -597,8 +836,11 @@ def usable_segment_text(segment) -> str | None:
     text = collapse(getattr(segment, "text", None) or "")
     if not text:
         return None
+    threshold = (
+        config.WHISPER_MIN_AVG_LOGPROB if min_avg_logprob is None else min_avg_logprob
+    )
     avg_logprob = getattr(segment, "avg_logprob", None)
-    if avg_logprob is not None and avg_logprob < config.WHISPER_MIN_AVG_LOGPROB:
+    if avg_logprob is not None and avg_logprob < threshold:
         return None
     return text
 
@@ -606,8 +848,8 @@ def usable_segment_text(segment) -> str | None:
 def transcribe(model, path: Path) -> list[str]:
     """Transcribeer één segment. VAD uit, zodat de hoge stem van Mickey blijft staan.
 
-    Segmenten met een te lage kans (muziek, effecten, onverstaanbare stem) vallen
-    weg. De tekst daarvan gaat niet naar de log, zodat een verzinsel niet blijft hangen.
+    Direct na een segment met 'codewoord' geldt een extra ruime logprob-drempel,
+    zodat een korte, hoge uitroep van Mickey over muziek heen niet stilletjes wegvalt.
     """
     segments, _info = model.transcribe(
         str(path),
@@ -623,11 +865,27 @@ def transcribe(model, path: Path) -> list[str]:
         compression_ratio_threshold=config.WHISPER_COMPRESSION_RATIO_THRESHOLD,
     )
     parts: list[str] = []
+    after_codeword = False
     for segment in segments:
-        text = usable_segment_text(segment)
+        min_logprob = (
+            config.WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB
+            if after_codeword
+            else config.WHISPER_MIN_AVG_LOGPROB
+        )
+        text = usable_segment_text(segment, min_avg_logprob=min_logprob)
         if text is None:
+            if config.DEBUG_TRANSCRIPTS:
+                raw_text = collapse(getattr(segment, "text", None) or "")
+                if raw_text and any(kw in raw_text.casefold() for kw in config.KEYWORDS):
+                    log.info(
+                        "DEBUG afgewezen segment (avg_logprob=%.2f): %s",
+                        getattr(segment, "avg_logprob", 0.0),
+                        raw_text,
+                    )
+            after_codeword = False
             continue
         parts.append(text)
+        after_codeword = "codewoord" in text.casefold() or "woord van vandaag" in text.casefold()
     return parts
 
 
@@ -681,16 +939,20 @@ def register_hearing(
             display = candidate["word"]
             confirmed = count >= config.CONFIRMATIONS_REQUIRED
             phrases = [hearing["phrase"] for hearing in candidate["hearings"][:2]]
+            variants = heard_variants(candidate["hearings"])
             if confirmed:
                 bucket["verified"] = display
                 bucket["verified_at"] = heard_at.isoformat(timespec="seconds")
                 bucket["notified"] = False
                 bucket["phrases"] = phrases
+                bucket["variants"] = variants
             first_time = (
                 count == 1
                 and not candidate.get("preliminary_alert_attempted")
                 and not candidate.get("preliminary_notified")
             )
+        else:
+            variants = heard_variants(candidate["hearings"])
         if first_time:
             candidate["preliminary_alert_attempted"] = True
         save_state(state)
@@ -717,7 +979,7 @@ def register_hearing(
     if not confirmed:
         return False
 
-    if notify_saved_codeword(display, phrases):
+    if notify_saved_codeword(display, phrases, variants):
         with STATE_LOCK:
             bucket = ensure_day(state, day)
             bucket["notified"] = True
@@ -763,7 +1025,10 @@ def process_loop(
                 log.exception("Transcriptie van %s mislukt.", path.name)
                 continue
             text = joined_transcript(parts)
-            if "codewoord" not in text.casefold():
+            lowered = text.casefold()
+            if config.DEBUG_TRANSCRIPTS and any(kw in lowered for kw in config.KEYWORDS):
+                log.info("DEBUG transcript (%s): %s", path.name, text)
+            if "codewoord" not in lowered and "woord van vandaag" not in lowered:
                 continue
             heard_at = item["started"]
             verified_now = False
@@ -908,13 +1173,19 @@ def retry_pending_notification(state: dict, day: date) -> None:
     bucket = ensure_day(state, day)
     word = bucket.get("verified")
     phrases = list(bucket.get("phrases") or [])
+    variants = list(bucket.get("variants") or []) or None
     if not word or bucket.get("notified"):
         return
     if len(phrases) < 2:
         raise SystemExit(
             f"Codewoord {word} staat vast, maar er zijn geen twee zinnen opgeslagen om te melden."
         )
-    if not notify_saved_codeword(word, phrases):
+    sent = (
+        notify_saved_codeword(word, phrases, variants)
+        if variants
+        else notify_saved_codeword(word, phrases)
+    )
+    if not sent:
         return
     bucket["notified"] = True
     save_state(state)
@@ -929,6 +1200,27 @@ def retry_pending_notifications(state: dict, exclude_day: date) -> None:
         retry_pending_notification(state, date.fromisoformat(key))
 
 
+def wait_until_listening_start(day: date) -> None:
+    """Wacht tot het dagelijkse starttijdstip (06:00 Europe/Amsterdam) als een run vroeg start."""
+    target = config.start_of_listening_day(day)
+    now = config.now_amsterdam()
+    if now >= target:
+        return
+    wait_seconds = int((target - now).total_seconds())
+    log.info(
+        "Te vroeg voor %s (%s). Wacht %s seconden tot %s.",
+        day.isoformat(),
+        now.strftime("%H:%M:%S"),
+        wait_seconds,
+        target.strftime("%H:%M:%S"),
+    )
+    while True:
+        remaining = (target - config.now_amsterdam()).total_seconds()
+        if remaining <= 0:
+            break
+        time.sleep(min(5.0, remaining))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Vang het Disney-codewoord van Sky Radio.")
     parser.add_argument(
@@ -940,6 +1232,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--reset-today",
         action="store_true",
         help="Wis de teller van vandaag en luister opnieuw. Het vorige woord wordt niet gelogd.",
+    )
+    parser.add_argument(
+        "--wait-until-start",
+        action="store_true",
+        help="Wacht tot 06:00 Europe/Amsterdam als het script vóór die tijd start.",
     )
     return parser
 
@@ -971,7 +1268,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         day = now.date()
-        state = load_state()
         bucket = ensure_day(state, day)
         if bucket.get("verified") and bucket.get("notified"):
             log.info(
@@ -983,7 +1279,12 @@ def main(argv: list[str] | None = None) -> int:
         if bucket.get("verified") and not bucket.get("notified"):
             log.info("Codewoord staat vast maar is nog niet gemeld. Notificatie opnieuw sturen.")
             retry_pending_notification(state, day)
+            if not bucket.get("notified"):
+                relay = should_relay(day, False)
             return 0
+
+        if args.wait_until_start:
+            wait_until_listening_start(day)
 
         existing = len(bucket.get("candidates") or [])
         if existing:
@@ -998,11 +1299,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             interrupted = True
             reason = "interrupted"
-        verified = bool((state.get(day.isoformat()) or {}).get("verified"))
-        if verified or reason == "end_of_day":
+        day_bucket = state.get(day.isoformat()) or {}
+        verified_done = bool(day_bucket.get("verified") and day_bucket.get("notified"))
+        if verified_done or reason == "end_of_day":
             relay = False
         else:
-            relay = should_relay(day, verified)
+            relay = should_relay(day, verified_done)
             if relay and interrupted:
                 log.info(
                     "Run stopte voortijdig zonder geverifieerd codewoord. Volgende estafette-runner start."

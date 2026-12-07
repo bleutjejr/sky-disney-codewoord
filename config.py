@@ -20,6 +20,8 @@ def _env_flag(name: str, default: bool = False) -> bool:
 TIMEZONE = ZoneInfo("Europe/Amsterdam")
 CAMPAIGN_START = date(2026, 11, 27)
 CAMPAIGN_END = date(2026, 12, 24)
+LISTEN_START_HOUR = int(os.environ.get("LISTEN_START_HOUR", "6"))
+LISTEN_START_MINUTE = int(os.environ.get("LISTEN_START_MINUTE", "0"))
 
 STREAM_URL = os.environ.get(
     "STREAM_URL",
@@ -39,30 +41,38 @@ WHISPER_COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_BEAM_SIZE = int(os.environ.get("WHISPER_BEAM_SIZE", "3"))
 # Uit: de korte, hoge stem van Mickey wordt anders als geluidseffect weggeknipt.
 WHISPER_VAD_FILTER = _env_flag("WHISPER_VAD_FILTER", False)
-# Alleen de twee vaste promo-zinnen. Geen voorbeeldwoord (Fantasie, Parijs,
-# Kasteel, Toveren): Whisper vult dat anders in bij ruis of muziek.
+# Alleen vocabulaire-hints (geen volledige trigger-zin en geen voorbeeld-codewoord).
+# Een hele promo-zin als initial_prompt liet Whisper die zin tijdens muziek
+# herhaaldelijk hallucineren, wat valse treffers en gemiste segmenten opleverde.
 WHISPER_INITIAL_PROMPT = os.environ.get(
     "WHISPER_INITIAL_PROMPT",
-    "Vandaag is dat codewoord. Ga naar de Sky App of skyradio.nl en vul daar dit codewoord in.",
+    "Sky Radio, Disneyland Paris, Sky App, skyradio.nl, codewoord.",
 )
-# Streng tegen verzinsels. Een segment onder deze avg_logprob telt niet mee.
-WHISPER_NO_SPEECH_THRESHOLD = 0.6
-WHISPER_LOG_PROB_THRESHOLD = -1.0
-WHISPER_COMPRESSION_RATIO_THRESHOLD = 2.4
-WHISPER_MIN_AVG_LOGPROB = -1.0
+# Ruim genoeg om de korte, hoge stem van Mickey over muziek heen niet weg te gooien.
+# Direct na een segment met "codewoord" is de drempel nog iets ruimer.
+WHISPER_NO_SPEECH_THRESHOLD = float(os.environ.get("WHISPER_NO_SPEECH_THRESHOLD", "0.75"))
+WHISPER_LOG_PROB_THRESHOLD = float(os.environ.get("WHISPER_LOG_PROB_THRESHOLD", "-1.5"))
+WHISPER_COMPRESSION_RATIO_THRESHOLD = float(
+    os.environ.get("WHISPER_COMPRESSION_RATIO_THRESHOLD", "2.4")
+)
+WHISPER_MIN_AVG_LOGPROB = float(os.environ.get("WHISPER_MIN_AVG_LOGPROB", "-1.4"))
+WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB = float(
+    os.environ.get("WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB", "-1.8")
+)
 
 SEGMENT_SECONDS = int(os.environ.get("SEGMENT_SECONDS", "45"))
 # 45s opname, elke 35s een nieuwe start. De laatste 10 seconden zitten ook
 # in de volgende chunk (meer dan 8), zodat een promo niet tussen twee
 # opnames doormidden wordt gesneden.
 OVERLAP_SECONDS = int(os.environ.get("OVERLAP_SECONDS", "10"))
-# Iets onder de 330 minuten, zodat afronden en de cache-stap binnen de job-timeout passen.
-RUN_BUDGET_SECONDS = int(os.environ.get("RUN_BUDGET_SECONDS", str(325 * 60)))
+# Iets onder de 330 minuten, zodat wachten tot 06:00, afronden en de cache-stap
+# ruim binnen de job-timeout van 345 minuten passen.
+RUN_BUDGET_SECONDS = int(os.environ.get("RUN_BUDGET_SECONDS", str(320 * 60)))
 # Langer dan de 35s tussen segmentstarts. Dezelfde aankondiging in twee
 # overlappende segmenten telt één keer; een latere herhaling telt weer apart.
 MIN_CONFIRMATION_GAP_SECONDS = int(os.environ.get("MIN_CONFIRMATION_GAP_SECONDS", "60"))
-# Tweede treffer: exact of SequenceMatcher >= 0.75, minstens 60 seconden later.
-FUZZY_RATIO = float(os.environ.get("FUZZY_RATIO", "0.75"))
+# Tweede treffer: exact of (fonetische) SequenceMatcher >= 0.76, minstens 60 seconden later.
+FUZZY_RATIO = float(os.environ.get("FUZZY_RATIO", "0.76"))
 CONFIRMATIONS_REQUIRED = int(os.environ.get("CONFIRMATIONS_REQUIRED", "2"))
 # Zet op true om elke zin met "disney" of "codewoord" in de Actions-log te zetten.
 DEBUG_TRANSCRIPTS = _env_flag("DEBUG_TRANSCRIPTS", False)
@@ -84,17 +94,25 @@ EPOCH_RESETS: dict[int, tuple[date, ...]] = {
     4: (date(2026, 11, 28),),
 }
 
-# Elke woordsoort mag. Nederlands blijft, songtekst-Engels valt af.
-# zipf_nl >= 2.0 én zipf_nl >= zipf_en - 0.5.
+# Hoge recall: liever een zeldzaam of vervormd Nederlands woord doorlaten dan
+# een codewoord missen. Alleen overduidelijk veelvoorkomend Engels (songtekst)
+# valt af via EN_REJECT_ZIPF_MIN en EN_REJECT_NL_MARGIN.
 ZIPF_MIN = 2.0
-ZIPF_EN_MARGIN = 0.5
-# Spelfouten: SequenceMatcher >= 0.78 tegen een Nederlands woord met zipf >= 3.
+EN_REJECT_ZIPF_MIN = 4.0
+EN_REJECT_NL_MARGIN = 0.8
+# Voor niet-destructieve suggesties (alleen bij zeer sterke gelijkenis) en
+# het afwijzen van duidelijke spelfouten van Engelse songtekstwoorden (zoals "lovve").
 ZIPF_FUZZY_MIN = 3.0
-FUZZY_LEXICON_RATIO = 0.78
+EN_TYPO_ZIPF_MIN = 4.5
+FUZZY_LEXICON_RATIO = 0.82
 WORDFREQ_TOP_N = 25000
 
-# Namen die in het Nederlands weinig voorkomen, maar wél het codewoord kunnen zijn.
+# Namen en Disney-termen die altijd direct worden geaccepteerd, ook als ze Engels lijken.
 DISNEY_NAMEN = {
+    "frozen",
+    "magic",
+    "paris",
+    "parijs",
     "olaf",
     "elsa",
     "anna",
@@ -184,13 +202,28 @@ BLACKLIST = {
     "disneyland",
     "codewoord",
     "zang",
+    "muziek",
     "tv",
     "gelderland",
     "ondertiteling",
     "amara",
     "bedankt",
     "kijken",
+    "en",
+    "of",
+    "op",
+    "van",
+    "voor",
+    "met",
+    "aan",
+    "open",
+    "win",
+    "luister",
 }
+
+# Korte tussenwoorden die direct na "codewoord" kunnen staan vóór het echte woord
+# (bijv. "Het codewoord is: Kasteel" of "Het codewoord van vandaag is een Kasteel").
+BRIDGE_WORDS = {"is", "luidt", "de", "het", "een"}
 
 
 def now_amsterdam() -> datetime:
@@ -206,6 +239,15 @@ def campaign_bounds() -> tuple[datetime, datetime]:
 def in_campaign(moment: datetime) -> bool:
     start, end = campaign_bounds()
     return start <= moment <= end
+
+
+def start_of_listening_day(day: date) -> datetime:
+    """Eerste moment waarop deze kalenderdag beluisterd mag worden (06:00 NL)."""
+    return datetime.combine(
+        day,
+        time(LISTEN_START_HOUR, LISTEN_START_MINUTE, 0),
+        tzinfo=TIMEZONE,
+    )
 
 
 def end_of_listening_day(day: date) -> datetime:
