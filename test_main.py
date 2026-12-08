@@ -107,6 +107,42 @@ class RegisterHearingTests(unittest.TestCase):
         high_alert.assert_called_once()
         self.assertEqual(state[day.isoformat()]["variants"], ["Geerstvloed", "Kerstvlo"])
 
+    def test_dec8_vakantie_log_variants_extract_and_verify(self):
+        state = {}
+        day = date(2026, 12, 8)
+        t1 = datetime(2026, 12, 8, 17, 12, 58, tzinfo=timezone.utc)
+        t2 = datetime(2026, 12, 8, 18, 23, 39, tzinfo=timezone.utc)
+
+        transcript_1 = (
+            "En wil jij Mickey en als hun vrienden ontmoeten in hun betoverende wereld, "
+            "ga naar de Sky App of skyradio.nl en veel daar dit codewoording. Varkantie! "
+            "Sky Radio, The Christmas Station We could be together in a harmony"
+        )
+        transcript_2 = "Vandaag is dat codewoord... Vorkalcie!"
+
+        hits_1 = main.review_transcript(transcript_1)
+        hits_2 = main.review_transcript(transcript_2)
+        self.assertEqual(hits_1[0][0], "Vakantie")
+        self.assertEqual(hits_2[0][0], "Vorkalcie")
+
+        with (
+            patch("main.send_candidate_alert") as low_alert,
+            patch("main.notify_saved_codeword", return_value=True) as high_alert,
+        ):
+            first = main.register_hearing(state, day, hits_1[0][0], hits_1[0][1], t1)
+            second = main.register_hearing(state, day, hits_2[0][0], hits_2[0][1], t2)
+
+        self.assertFalse(first)
+        self.assertTrue(second)
+        low_alert.assert_called_once_with("Vakantie", hits_1[0][1])
+        high_alert.assert_called_once_with(
+            "Vakantie",
+            [hits_1[0][1], hits_2[0][1]],
+            ["Vakantie", "Vorkalcie"],
+        )
+        self.assertEqual(state[day.isoformat()]["verified"], "Vakantie")
+        self.assertTrue(state[day.isoformat()]["notified"])
+
     def test_pending_previous_day_notification_is_retried(self):
         yesterday = date(2026, 11, 28)
         today = date(2026, 11, 29)
@@ -155,6 +191,15 @@ class TranscriptSegmentTests(unittest.TestCase):
 
         bridge = main.review_transcript("Het Disney-codewoord van vandaag is: Sneeuwpop!")
         self.assertEqual(bridge[0][0], "Sneeuwpop")
+
+        double_bridge = main.review_transcript("Het codewoord van vandaag is een: Sprookje!")
+        self.assertEqual(double_bridge[0][0], "Sprookje")
+
+        spaced_trigger = main.review_transcript('Vandaag is dat code woord - "Vakantie"!')
+        self.assertEqual(spaced_trigger[0][0], "Vakantie")
+
+        merged_in = main.review_transcript("Ga naar de Sky App en veel daar dit codewoording. Varkantie!")
+        self.assertEqual(merged_in[0][0], "Vakantie")
 
     def test_whisper_hallucination_loop_is_ignored(self):
         loop = (
@@ -212,6 +257,34 @@ class WordValidationTests(unittest.TestCase):
 
         ok, _word, detail = main.judge_word("lovve")
         self.assertFalse(ok, detail)
+
+    def test_mickey_phonetic_similarity_matches_variants_without_false_merges(self):
+        for left, right in (
+            ("Varkantie", "Vorkalcie"),
+            ("Vakantie", "Vorkalcie"),
+            ("Castile", "Kasteel"),
+            ("Gastiel", "Kostiel"),
+            ("Photosie", "Fantasie"),
+            ("Geerstvloed", "Kerstvlo"),
+        ):
+            self.assertGreaterEqual(
+                main.words_similar(left, right),
+                main.config.FUZZY_RATIO,
+                f"{left} vs {right}",
+            )
+
+        for left, right in (
+            ("Fantasie", "Vakantie"),
+            ("Winter", "Wonder"),
+            ("Kerstmis", "Kerstman"),
+            ("Cadeau", "Kasteel"),
+            ("Kasteel", "Kerstvlo"),
+        ):
+            self.assertLess(
+                main.words_similar(left, right),
+                main.config.FUZZY_RATIO,
+                f"{left} vs {right} mogen niet matchen",
+            )
 
 
 class TimingTests(unittest.TestCase):

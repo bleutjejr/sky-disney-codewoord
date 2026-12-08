@@ -41,15 +41,19 @@ WHISPER_COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
 WHISPER_BEAM_SIZE = int(os.environ.get("WHISPER_BEAM_SIZE", "3"))
 # Uit: de korte, hoge stem van Mickey wordt anders als geluidseffect weggeknipt.
 WHISPER_VAD_FILTER = _env_flag("WHISPER_VAD_FILTER", False)
-# Alleen vocabulaire-hints (geen volledige trigger-zin en geen voorbeeld-codewoord).
-# Een hele promo-zin als initial_prompt liet Whisper die zin tijdens muziek
-# herhaaldelijk hallucineren, wat valse treffers en gemiste segmenten opleverde.
+# Alleen korte vocabulaire-hints zonder domeinextensie (.nl) of volledige trigger-zin:
+# "skyradio.nl, codewoord." liet Whisper tijdens muziek nog steeds "codewoord.nl"
+# in een loop hallucineren.
 WHISPER_INITIAL_PROMPT = os.environ.get(
     "WHISPER_INITIAL_PROMPT",
-    "Sky Radio, Disneyland Paris, Sky App, skyradio.nl, codewoord.",
+    "Sky Radio, Disneyland Paris, codewoord.",
 )
+# Fallback-temperatuur laat Whisper uit herhalingsloops breken zodra compression_ratio > 2.4.
+WHISPER_TEMPERATURE = (0.0, 0.2)
+WHISPER_REPETITION_PENALTY = float(os.environ.get("WHISPER_REPETITION_PENALTY", "1.1"))
+WHISPER_NO_REPEAT_NGRAM_SIZE = int(os.environ.get("WHISPER_NO_REPEAT_NGRAM_SIZE", "4"))
 # Ruim genoeg om de korte, hoge stem van Mickey over muziek heen niet weg te gooien.
-# Direct na een segment met "codewoord" is de drempel nog iets ruimer.
+# Direct na een segment met "codewoord" is de drempel extra ruim.
 WHISPER_NO_SPEECH_THRESHOLD = float(os.environ.get("WHISPER_NO_SPEECH_THRESHOLD", "0.75"))
 WHISPER_LOG_PROB_THRESHOLD = float(os.environ.get("WHISPER_LOG_PROB_THRESHOLD", "-1.5"))
 WHISPER_COMPRESSION_RATIO_THRESHOLD = float(
@@ -57,7 +61,7 @@ WHISPER_COMPRESSION_RATIO_THRESHOLD = float(
 )
 WHISPER_MIN_AVG_LOGPROB = float(os.environ.get("WHISPER_MIN_AVG_LOGPROB", "-1.4"))
 WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB = float(
-    os.environ.get("WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB", "-1.8")
+    os.environ.get("WHISPER_CODEWORD_FOLLOWUP_MIN_AVG_LOGPROB", "-2.5")
 )
 
 SEGMENT_SECONDS = int(os.environ.get("SEGMENT_SECONDS", "45"))
@@ -79,6 +83,8 @@ DEBUG_TRANSCRIPTS = _env_flag("DEBUG_TRANSCRIPTS", False)
 
 KEYWORDS = (
     "codewoord",
+    "code woord",
+    "koodwoord",
     "disney",
     "disneyland",
     "woord van vandaag",

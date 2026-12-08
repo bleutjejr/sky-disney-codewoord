@@ -37,19 +37,27 @@ log = logging.getLogger("codewoord")
 # Het eerstvolgende woord van minstens 3 letters na de promo-varianten, plus optioneel
 # een tweede woord voor gesplitste samenstellingen/verkleinwoorden ("Sprook je!", "Geerst vloo!").
 # Korte tussenwoorden ("is", "luidt", "de", "het", "een") na "codewoord" worden overgeslagen.
-_BRIDGE = r"(?:[.,:!?\s]+(?:is|luidt|de|het|een))?"
-_WORD_CAPTURE = r"[.,:!?\s]+([a-zA-ZÀ-ÿ-]{3,})(?:[ \t]+([a-zA-ZÀ-ÿ-]{2,}))?"
+# Whisper plakt "codewoord in" soms samen tot "codewoording" of splitst het tot "code woord".
+_CODEWORD_TOKEN = r"(?:disney[- ]?)?(?:code[\s-]?woord|kood[\s-]?woord)(?:ing|in|en|je)?"
+_SEP = r"""(?:[.,:!?;'"“”‘’()–—\s]|(?<=\s)-(?=\s))+"""
+_BRIDGE = rf"(?:{_SEP}(?:is|luidt|de|het|een)){{0,2}}"
+_WORD_CAPTURE = rf"{_SEP}([a-zA-ZÀ-ÿ-]{{3,}})(?:[ \t]+([a-zA-ZÀ-ÿ-]{{2,}}))?"
+
+TRIGGER_RE = re.compile(
+    r"(?:code[\s-]?woord|kood[\s-]?woord|woord\s+van\s+vandaag)",
+    re.IGNORECASE,
+)
 
 PATTERN_DAT = re.compile(
-    rf"(?:vandaag\s+is\s+)?(?:dat|het|dit)\s+(?:disney[- ]?)?codewoord(?:\s+van\s+vandaag)?{_BRIDGE}{_WORD_CAPTURE}",
+    rf"(?:vandaag\s+is\s+)?(?:dat|het|dit)\s+{_CODEWORD_TOKEN}(?:\s+van\s+vandaag)?{_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
 PATTERN_IN = re.compile(
-    rf"(?:vul|veel|vol)?\s*daar\s+(?:dit|het|dat)\s+(?:disney[- ]?)?codewoord\s+in{_BRIDGE}{_WORD_CAPTURE}",
+    rf"(?:vul|veel|vol)?\s*daar\s+(?:dit|het|dat)\s+{_CODEWORD_TOKEN}(?:\s+in\b)?{_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
 PATTERN_PLAIN = re.compile(
-    rf"(?:disney[- ]?codewoord|kerstcodewoord|woord\s+van\s+vandaag){_BRIDGE}{_WORD_CAPTURE}",
+    rf"(?:{_CODEWORD_TOKEN}\s+van\s+vandaag|disney[- ]?(?:code[\s-]?woord|kood[\s-]?woord)(?:ing|in|en|je)?|kerstcodewoord|woord\s+van\s+vandaag){_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
 PROMO_PATTERNS = (PATTERN_DAT, PATTERN_IN, PATTERN_PLAIN)
@@ -104,6 +112,10 @@ def setup_logging() -> None:
     root.setLevel(logging.INFO)
 
 
+def has_codeword_trigger(text: str) -> bool:
+    return bool(TRIGGER_RE.search(text))
+
+
 def normalize_word(word: str) -> str:
     return word.casefold().replace("-", "").replace("'", "").strip()
 
@@ -111,13 +123,15 @@ def normalize_word(word: str) -> str:
 def phonetic_key(word: str) -> str:
     """Nederlandse fonetische sleutel om Mickey-stem-varianten bij elkaar te brengen.
 
-    Voorbeelden: Kastiel/Kasteel -> kastel, Gastiel -> gastel, Kostiel -> kostel,
-    Geerstvloed/Kerstvlo -> gerstvloet/kerstvlo.
+    Voorbeelden: Kastiel/Kasteel -> kastel, Vakantie -> vakansi,
+    Vorkalcie -> vorkalsi, Geerstvloed/Kerstvlo -> gerstvloet/kerstvlo.
     """
     text = unicodedata.normalize("NFKD", normalize_word(word))
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = re.sub(r"[^a-z]", "", text)
     text = text.replace("ph", "f").replace("qu", "kw").replace("ij", "ei").replace("y", "i")
+    # Nederlandse -tie/-cie/-sie/-tsie/-zie uitgangen klinken bijna identiek.
+    text = re.sub(r"(?:ts|t|c|s|z)ie$", "si", text)
     text = re.sub(r"c(?=[eiy])", "s", text)
     text = text.replace("c", "k")
     text = (
@@ -135,14 +149,45 @@ def phonetic_key(word: str) -> str:
     return text
 
 
+def match_phonetic_key(word: str) -> str:
+    """Grovere fonetische sleutel voor kandidaat-koppeling bij Mickey's hoge stem.
+
+    Vangt stemhebbend/stemloos-wisselingen (g/k, v/f, z/s, d/t, b/p), Engelse stomme -e
+    (Castile) en klinkerverschuivingen (Kostiel/Kasteel, Vorkalcie/Vakantie, Fotosie/Fantasie).
+    """
+    text = phonetic_key(word)
+    text = text.translate(str.maketrans("gvzdb", "kfstp"))
+    if len(text) >= 5 and text.endswith("e") and text[-2] in "lrntskp":
+        text = text[:-1]
+    if len(text) >= 5:
+        body, tail = (text[:-1], text[-1]) if text.endswith("i") else (text, "")
+        body = re.sub(r"[aeiou]+", "a", body)
+        text = body + tail
+    text = re.sub(r"([a-z])\1+", r"\1", text)
+    return text
+
+
 def words_similar(left: str, right: str) -> float:
-    raw_ratio = SequenceMatcher(None, normalize_word(left), normalize_word(right)).ratio()
+    norm_left = normalize_word(left)
+    norm_right = normalize_word(right)
+    raw_ratio = SequenceMatcher(None, norm_left, norm_right).ratio()
     phon_left = phonetic_key(left)
     phon_right = phonetic_key(right)
     if not phon_left or not phon_right:
         return raw_ratio
     phon_ratio = SequenceMatcher(None, phon_left, phon_right).ratio()
-    return max(raw_ratio, phon_ratio)
+    best = max(raw_ratio, phon_ratio)
+    # Grovere Mickey-stem-sleutel alleen voor langere woorden (>= 6 letters) waarbij
+    # minstens één vorm geen bekend Nederlands/Disney-woord is, zodat twee verschillende
+    # echte woorden (zoals Winter/Wonder of Kerstmis/Kerstman) niet onterecht samenvallen.
+    if min(len(norm_left), len(norm_right)) >= 6 and not (
+        _is_known_dutch_or_disney(left) and _is_known_dutch_or_disney(right)
+    ):
+        coarse_left = match_phonetic_key(left)
+        coarse_right = match_phonetic_key(right)
+        if coarse_left and coarse_right:
+            best = max(best, SequenceMatcher(None, coarse_left, coarse_right).ratio())
+    return best
 
 
 def collapse(text: str) -> str:
@@ -271,6 +316,60 @@ def _exact_phonetic_dutch(word: str) -> str | None:
     return candidate
 
 
+def _levenshtein_is_one(left: str, right: str) -> bool:
+    if abs(len(left) - len(right)) > 1 or left == right:
+        return False
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) == 1
+    short, long = (left, right) if len(left) < len(right) else (right, left)
+    i = j = diffs = 0
+    while i < len(short) and j < len(long):
+        if short[i] != long[j]:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def _high_confidence_dutch(word: str) -> str | None:
+    """Herken 1-teken Whisper-spelfouten op lange woorden (bijv. Varkantie -> Vakantie).
+
+    Streng begrensd (minstens 7 letters, zelfde beginletter, exact 1 teken verschil,
+    ratio >= 0.90, hoogfrequent Nederlands zipf >= 4.0) zodat varianten zoals
+    Gastiel, Kostiel, Castile of Kerstvlo nooit worden verminkt.
+    """
+    key = normalize_word(word)
+    if len(key) < 7:
+        return None
+    hits = get_close_matches(key, _strong_words("nl"), n=5, cutoff=0.90)
+    candidates: list[tuple[float, str]] = []
+    for hit in hits:
+        if hit == key or hit in config.BLACKLIST:
+            continue
+        if key[0] != hit[0] and {key[0], hit[0]} != {"c", "k"}:
+            continue
+        if not _levenshtein_is_one(key, hit):
+            continue
+        zipf_nl = _zipf(hit, "nl")
+        zipf_en = _zipf(hit, "en")
+        if zipf_nl < 4.0:
+            continue
+        if zipf_en >= config.EN_REJECT_ZIPF_MIN and zipf_nl < zipf_en - config.EN_REJECT_NL_MARGIN:
+            continue
+        candidates.append((zipf_nl, hit))
+    if len(candidates) == 1:
+        return candidates[0][1]
+    if len(candidates) > 1:
+        candidates.sort(reverse=True)
+        if candidates[0][0] - candidates[1][0] >= 0.8:
+            return candidates[0][1]
+    return None
+
+
 def judge_word(raw: str) -> tuple[bool, str, str]:
     """Keur één geëxtraheerd woord met hoge recall.
 
@@ -313,6 +412,16 @@ def judge_word(raw: str) -> tuple[bool, str, str]:
             f"geëxtraheerd: {word} -> {display} | geaccepteerd: fonetisch Nederlands",
         )
 
+    # Zeer zekere 1-letter-spelfout op een lang Nederlands woord (bijv. Varkantie -> Vakantie).
+    close_dutch = _high_confidence_dutch(word)
+    if close_dutch is not None:
+        display = _match_case(word, close_dutch)
+        return (
+            True,
+            display,
+            f"geëxtraheerd: {word} -> {display} | geaccepteerd: bijna-exact Nederlands",
+        )
+
     # Wijs duidelijke spelfouten van zeer veelvoorkomende Engelse songtekstwoorden af (bijv. "lovve"),
     # maar nooit als het woord fonetisch dicht bij een Nederlands woord zit.
     english_hit, english_ratio = _best_fuzzy(key, _strong_words("en"), skip_self=False)
@@ -352,7 +461,8 @@ def _is_hallucination_loop(text: str, match: re.Match) -> bool:
     """Herken Whisper-herhalingsloops vlak voor de match (bijv. 5x 'vul daar dit codewoord in')."""
     window_start = max(0, match.start(1) - 240)
     prefix = text[window_start : match.start(1)].casefold()
-    return prefix.count("codewoord") >= 3 or prefix.count("sky app") >= 3
+    codeword_hits = len(re.findall(r"(?:code[\s-]?woord|kood[\s-]?woord)", prefix))
+    return codeword_hits >= 3 or prefix.count("sky app") >= 3
 
 
 def _extract_candidate_word(text: str, match: re.Match) -> str:
@@ -420,7 +530,7 @@ def _phrase_for_match(text: str, match: re.Match) -> str:
 def review_transcript(text: str) -> list[tuple[str, str]]:
     """Log elke treffer en geef de geaccepteerde (woord, zin)-paren."""
     text = collapse(text)
-    if "codewoord" not in text.casefold() and "woord van vandaag" not in text.casefold():
+    if not has_codeword_trigger(text):
         return []
     matches = _pattern_matches(text)
     if not matches:
@@ -857,7 +967,9 @@ def transcribe(model, path: Path) -> list[str]:
         beam_size=config.WHISPER_BEAM_SIZE,
         best_of=1,
         condition_on_previous_text=False,
-        temperature=0.0,
+        temperature=config.WHISPER_TEMPERATURE,
+        repetition_penalty=config.WHISPER_REPETITION_PENALTY,
+        no_repeat_ngram_size=config.WHISPER_NO_REPEAT_NGRAM_SIZE,
         vad_filter=config.WHISPER_VAD_FILTER,
         initial_prompt=config.WHISPER_INITIAL_PROMPT,
         no_speech_threshold=config.WHISPER_NO_SPEECH_THRESHOLD,
@@ -874,18 +986,24 @@ def transcribe(model, path: Path) -> list[str]:
         )
         text = usable_segment_text(segment, min_avg_logprob=min_logprob)
         if text is None:
-            if config.DEBUG_TRANSCRIPTS:
-                raw_text = collapse(getattr(segment, "text", None) or "")
-                if raw_text and any(kw in raw_text.casefold() for kw in config.KEYWORDS):
-                    log.info(
-                        "DEBUG afgewezen segment (avg_logprob=%.2f): %s",
-                        getattr(segment, "avg_logprob", 0.0),
-                        raw_text,
-                    )
+            raw_text = collapse(getattr(segment, "text", None) or "")
+            if raw_text and (
+                after_codeword
+                or (
+                    config.DEBUG_TRANSCRIPTS
+                    and any(kw in raw_text.casefold() for kw in config.KEYWORDS)
+                )
+            ):
+                log.info(
+                    "Afgewezen segment%s (avg_logprob=%.2f): %s",
+                    " na codewoord" if after_codeword else "",
+                    getattr(segment, "avg_logprob", 0.0),
+                    raw_text,
+                )
             after_codeword = False
             continue
         parts.append(text)
-        after_codeword = "codewoord" in text.casefold() or "woord van vandaag" in text.casefold()
+        after_codeword = has_codeword_trigger(text)
     return parts
 
 
@@ -1028,7 +1146,7 @@ def process_loop(
             lowered = text.casefold()
             if config.DEBUG_TRANSCRIPTS and any(kw in lowered for kw in config.KEYWORDS):
                 log.info("DEBUG transcript (%s): %s", path.name, text)
-            if "codewoord" not in lowered and "woord van vandaag" not in lowered:
+            if not has_codeword_trigger(text):
                 continue
             heard_at = item["started"]
             verified_now = False
