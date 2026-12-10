@@ -38,13 +38,13 @@ log = logging.getLogger("codewoord")
 # een tweede woord voor gesplitste samenstellingen/verkleinwoorden ("Sprook je!", "Geerst vloo!").
 # Korte tussenwoorden ("is", "luidt", "de", "het", "een") na "codewoord" worden overgeslagen.
 # Whisper plakt "codewoord in" soms samen tot "codewoording" of splitst het tot "code woord".
-_CODEWORD_TOKEN = r"(?:disney[- ]?)?(?:code[\s-]?woord|kood[\s-]?woord)(?:ing|in|en|je)?"
+_CODEWORD_TOKEN = r"(?:disney[- ]?)?(?:code[\s-]?woor[dt]|kood[\s-]?woor[dt])(?:ing|in|en|je)?"
 _SEP = r"""(?:[.,:!?;'"“”‘’()–—\s]|(?<=\s)-(?=\s))+"""
 _BRIDGE = rf"(?:{_SEP}(?:is|luidt|de|het|een)){{0,2}}"
 _WORD_CAPTURE = rf"{_SEP}([a-zA-ZÀ-ÿ-]{{3,}})(?:[ \t]+([a-zA-ZÀ-ÿ-]{{2,}}))?"
 
 TRIGGER_RE = re.compile(
-    r"(?:code[\s-]?woord|kood[\s-]?woord|woord\s+van\s+vandaag)",
+    r"(?:code[\s-]?woor[dt]|kood[\s-]?woor[dt]|woord\s+van\s+vandaag)",
     re.IGNORECASE,
 )
 
@@ -57,7 +57,7 @@ PATTERN_IN = re.compile(
     re.IGNORECASE,
 )
 PATTERN_PLAIN = re.compile(
-    rf"(?:{_CODEWORD_TOKEN}\s+van\s+vandaag|disney[- ]?(?:code[\s-]?woord|kood[\s-]?woord)(?:ing|in|en|je)?|kerstcodewoord|woord\s+van\s+vandaag){_BRIDGE}{_WORD_CAPTURE}",
+    rf"(?:{_CODEWORD_TOKEN}\s+van\s+vandaag|disney[- ]?(?:code[\s-]?woor[dt]|kood[\s-]?woor[dt])(?:ing|in|en|je)?|kerstcodewoor[dt]|woord\s+van\s+vandaag){_BRIDGE}{_WORD_CAPTURE}",
     re.IGNORECASE,
 )
 PROMO_PATTERNS = (PATTERN_DAT, PATTERN_IN, PATTERN_PLAIN)
@@ -129,9 +129,13 @@ def phonetic_key(word: str) -> str:
     text = unicodedata.normalize("NFKD", normalize_word(word))
     text = "".join(ch for ch in text if not unicodedata.combining(ch))
     text = re.sub(r"[^a-z]", "", text)
+    # Engelse/Nederlandse namen op -ey (Mickey, Disney, Sulley) klinken aan het eind als /i/.
+    text = re.sub(r"ey$", "i", text)
     text = text.replace("ph", "f").replace("qu", "kw").replace("ij", "ei").replace("y", "i")
     # Nederlandse -tie/-cie/-sie/-tsie/-zie uitgangen klinken bijna identiek.
     text = re.sub(r"(?:ts|t|c|s|z)ie$", "si", text)
+    # Eind-ie (Minnie, Millie, Bambi/Bambie) klinkt als /i/, niet als /e/ (zoals Kastiel/Kasteel).
+    text = re.sub(r"ie$", "i", text)
     text = re.sub(r"c(?=[eiy])", "s", text)
     text = text.replace("c", "k")
     text = (
@@ -216,11 +220,117 @@ def _zipf(word: str, lang: str) -> float:
     return zipf_frequency(word, lang)
 
 
+def _is_disney_name(word: str) -> bool:
+    key = normalize_word(word)
+    if not key:
+        return False
+    if key in config.DISNEY_NAMEN:
+        return True
+    parts = key.split()
+    return len(parts) >= 2 and all(part in config.DISNEY_NAMEN for part in parts)
+
+
+def _format_disney_name(original: str, canonical: str) -> str:
+    if original.isupper():
+        return canonical.upper()
+    if canonical == "mcqueen":
+        return "McQueen"
+    return canonical[:1].upper() + canonical[1:]
+
+
+def _disney_fuzzy_targets() -> list[str]:
+    return sorted(config.DISNEY_NAMEN - config.DISNEY_NO_FUZZY)
+
+
+def _exact_phonetic_disney(word: str) -> str | None:
+    """Exacte fonetische match op een onderscheidende Disney-naam (bijv. Mini -> Minnie, Micky -> Mickey)."""
+    key = normalize_word(word)
+    if len(key) < 4 or key in config.DISNEY_NAMEN or key in config.BLACKLIST:
+        return None
+    zipf_nl = _zipf(key, "nl")
+    zipf_en = _zipf(key, "en")
+    if zipf_nl >= 3.5 and zipf_nl > zipf_en + 0.5:
+        return None
+    if zipf_en >= 4.5 and zipf_nl < zipf_en - 0.8:
+        return None
+    pkey = phonetic_key(key)
+    matches = [
+        target
+        for target in _disney_fuzzy_targets()
+        if phonetic_key(target) == pkey
+        and (key[0] == target[0] or {key[0], target[0]} == {"c", "k"})
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _near_disney_name(word: str) -> str | None:
+    """Herken 1-klank/1-letter Whisper-verbasteringen van Disney-figuren (bijv. Millie -> Minnie, Elza -> Elsa).
+
+    Beschermt echte Nederlandse woorden (nl >= 3.1 of duidelijk Nederlands nl >= 2.2 en nl > en + 0.8)
+    en Engelse songtekstwoorden.
+    """
+    key = normalize_word(word)
+    if len(key) < 4 or key in config.DISNEY_NAMEN or key in config.BLACKLIST:
+        return None
+    zipf_nl = _zipf(key, "nl")
+    zipf_en = _zipf(key, "en")
+    if zipf_nl >= 3.1 or (zipf_nl >= 2.2 and zipf_nl > zipf_en + 0.8):
+        return None
+    if zipf_en >= config.EN_REJECT_ZIPF_MIN and zipf_nl < zipf_en - config.EN_REJECT_NL_MARGIN:
+        return None
+
+    pkey = phonetic_key(key)
+    candidates: list[tuple[float, str]] = []
+    for target in _disney_fuzzy_targets():
+        if key[0] != target[0] and {key[0], target[0]} != {"c", "k"}:
+            continue
+        if key.startswith("ch") != target.startswith("ch"):
+            continue
+        tpkey = phonetic_key(target)
+        allow_four = len(target) == 4 and zipf_nl < 2.5 and _levenshtein_is_one(key, target)
+        phon_close = (
+            len(target) >= 5
+            and len(pkey) >= 4
+            and len(tpkey) >= 4
+            and _levenshtein_is_one(pkey, tpkey)
+            and (pkey[-1] == tpkey[-1] or len(pkey) >= 6)
+        )
+        raw_close = len(target) >= 5 and len(key) >= 5 and _levenshtein_is_one(key, target)
+        if not (allow_four or phon_close or raw_close):
+            continue
+        raw_ratio = SequenceMatcher(None, key, target).ratio()
+        phon_ratio = SequenceMatcher(None, pkey, tpkey).ratio()
+        if max(raw_ratio, phon_ratio) >= 0.75 and raw_ratio >= 0.62:
+            candidates.append((raw_ratio + phon_ratio, target))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    if len(candidates) == 1:
+        return candidates[0][1]
+    if candidates[0][0] - candidates[1][0] >= 0.12:
+        return candidates[0][1]
+    return None
+
+
+def _resolve_disney_part(word: str) -> str | None:
+    key = normalize_word(word)
+    if not key or key in config.BLACKLIST:
+        return None
+    if key in config.DISNEY_NAMEN:
+        return _format_disney_name(word, key)
+    matched = _exact_phonetic_disney(word) or _near_disney_name(word)
+    if matched is not None:
+        return _format_disney_name(word, matched)
+    return None
+
+
 def _is_known_dutch_or_disney(word: str) -> bool:
     key = normalize_word(word)
     if not key or key in config.BLACKLIST:
         return False
-    if key in config.DISNEY_NAMEN:
+    if _is_disney_name(word):
         return True
     zipf_nl = _zipf(key, "nl")
     zipf_en = _zipf(key, "en")
@@ -383,8 +493,26 @@ def judge_word(raw: str) -> tuple[bool, str, str]:
         return False, word, f"geëxtraheerd: {word or '—'} | afgewezen: te kort"
     if key in config.BLACKLIST:
         return False, word, f"geëxtraheerd: {word} | afgewezen: blacklist"
-    if key in config.DISNEY_NAMEN:
+    if _is_disney_name(word):
         return True, word, f"geëxtraheerd: {word} | geaccepteerd: disney-naam"
+
+    disney_exact = _exact_phonetic_disney(word)
+    if disney_exact is not None:
+        display = _format_disney_name(word, disney_exact)
+        return (
+            True,
+            display,
+            f"geëxtraheerd: {word} -> {display} | geaccepteerd: fonetisch Disney-naam",
+        )
+
+    disney_near = _near_disney_name(word)
+    if disney_near is not None:
+        display = _format_disney_name(word, disney_near)
+        return (
+            True,
+            display,
+            f"geëxtraheerd: {word} -> {display} | geaccepteerd: bijna-exact Disney-naam",
+        )
 
     zipf_nl = _zipf(key, "nl")
     zipf_en = _zipf(key, "en")
@@ -461,7 +589,7 @@ def _is_hallucination_loop(text: str, match: re.Match) -> bool:
     """Herken Whisper-herhalingsloops vlak voor de match (bijv. 5x 'vul daar dit codewoord in')."""
     window_start = max(0, match.start(1) - 240)
     prefix = text[window_start : match.start(1)].casefold()
-    codeword_hits = len(re.findall(r"(?:code[\s-]?woord|kood[\s-]?woord)", prefix))
+    codeword_hits = len(re.findall(r"(?:code[\s-]?woor[dt]|kood[\s-]?woor[dt])", prefix))
     return codeword_hits >= 3 or prefix.count("sky app") >= 3
 
 
@@ -477,9 +605,15 @@ def _extract_candidate_word(text: str, match: re.Match) -> str:
     if not first_key or not second_key or first_key in config.BLACKLIST:
         return first
 
-    # Tweeledige Disney-namen (bijv. Peter Pan, Kapitein Haak) behouden als naam.
-    if first_key in config.DISNEY_NAMEN and second_key in config.DISNEY_NAMEN:
-        return f"{first} {second}"
+    # Tweeledige Disney-namen (bijv. Minnie Mouse, Peter Pan, Kapitein Haak) behouden als naam.
+    first_disney = _resolve_disney_part(first)
+    second_disney = _resolve_disney_part(second)
+    if (
+        first_disney
+        and second_disney
+        and normalize_word(second_disney) not in {"paris", "parijs", "frozen", "magic"}
+    ):
+        return f"{first_disney} {second_disney}"
 
     tail = text[match.end(2) :].lstrip()
     at_utterance_end = (

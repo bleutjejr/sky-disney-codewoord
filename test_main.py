@@ -143,6 +143,50 @@ class RegisterHearingTests(unittest.TestCase):
         self.assertEqual(state[day.isoformat()]["verified"], "Vakantie")
         self.assertTrue(state[day.isoformat()]["notified"])
 
+    def test_dec9_minnie_log_variants_extract_and_verify(self):
+        state = {}
+        day = date(2026, 12, 9)
+        t1 = datetime(2026, 12, 9, 5, 26, 16, tzinfo=timezone.utc)
+        t2 = datetime(2026, 12, 9, 6, 39, 9, tzinfo=timezone.utc)
+
+        transcript_1 = (
+            "iedere dag is er een nieuw codewoord dat je heel simpel invult in de Sky App "
+            "of op skyradio.nl Vandaag is dat codewoort Mini! Doe mee en wie weet beleef jij "
+            "binnenkort de magische wereld van Disneyland ParijS"
+        )
+        transcript_2 = (
+            "Ga naar de skyapp of skyradio.nl en vul daar dit codewoord in. Millie!"
+        )
+        transcript_3 = (
+            "Codewoord dat je heel simpel invult in de sky-app of op skyradio.nl "
+            "Vandaag is dat codewoord mini!"
+        )
+
+        hits_1 = main.review_transcript(transcript_1)
+        hits_2 = main.review_transcript(transcript_2)
+        hits_3 = main.review_transcript(transcript_3)
+        self.assertEqual(hits_1[0][0], "Minnie")
+        self.assertEqual(hits_2[0][0], "Minnie")
+        self.assertEqual(hits_3[0][0], "Minnie")
+
+        with (
+            patch("main.send_candidate_alert") as low_alert,
+            patch("main.notify_saved_codeword", return_value=True) as high_alert,
+        ):
+            first = main.register_hearing(state, day, hits_1[0][0], hits_1[0][1], t1)
+            second = main.register_hearing(state, day, hits_2[0][0], hits_2[0][1], t2)
+
+        self.assertFalse(first)
+        self.assertTrue(second)
+        low_alert.assert_called_once_with("Minnie", hits_1[0][1])
+        high_alert.assert_called_once_with(
+            "Minnie",
+            [hits_1[0][1], hits_2[0][1]],
+            ["Minnie"],
+        )
+        self.assertEqual(state[day.isoformat()]["verified"], "Minnie")
+        self.assertTrue(state[day.isoformat()]["notified"])
+
     def test_pending_previous_day_notification_is_retried(self):
         yesterday = date(2026, 11, 28)
         today = date(2026, 11, 29)
@@ -201,6 +245,15 @@ class TranscriptSegmentTests(unittest.TestCase):
         merged_in = main.review_transcript("Ga naar de Sky App en veel daar dit codewoording. Varkantie!")
         self.assertEqual(merged_in[0][0], "Vakantie")
 
+        two_word_disney = main.review_transcript("Vandaag is dat codewoord. Mini Mouse!")
+        self.assertEqual(two_word_disney[0][0], "Minnie Mouse")
+
+        two_word_near = main.review_transcript("Vandaag is dat codewoord. Millie Mouse!")
+        self.assertEqual(two_word_near[0][0], "Minnie Mouse")
+
+        donald_duck = main.review_transcript("Vandaag is dat codewoord: Donald Duck!")
+        self.assertEqual(donald_duck[0][0], "Donald Duck")
+
     def test_whisper_hallucination_loop_is_ignored(self):
         loop = (
             "Ga naar de Sky App of skyradio.nl in vul daar dit codewoord in "
@@ -257,6 +310,34 @@ class WordValidationTests(unittest.TestCase):
 
         ok, _word, detail = main.judge_word("lovve")
         self.assertFalse(ok, detail)
+
+    def test_disney_phonetic_and_near_matching_without_hijacking_dutch(self):
+        expected = {
+            "Mini": "Minnie",
+            "mini": "Minnie",
+            "Millie": "Minnie",
+            "Micky": "Mickey",
+            "Mikkie": "Mickey",
+            "Goofie": "Goofy",
+            "Bambie": "Bambi",
+            "Donalt": "Donald",
+            "Elza": "Elsa",
+            "Stich": "Stitch",
+            "Vajana": "Vaiana",
+            "Raponzel": "Rapunzel",
+            "Pinokio": "Pinokkio",
+            "Tinkerbel": "Tinkerbell",
+        }
+        for raw, canonical in expected.items():
+            ok, word, detail = main.judge_word(raw)
+            self.assertTrue(ok, detail)
+            self.assertEqual(word, canonical, f"{raw} -> {word} ({detail})")
+
+        # Bestaande Nederlandse woorden mogen niet gekaapt worden door Disney-namen.
+        for raw in ("Bellen", "Magie", "Sneeuwpop", "Choco", "Kasteel", "Fantasie", "Vakantie", "Best"):
+            ok, word, detail = main.judge_word(raw)
+            self.assertTrue(ok, detail)
+            self.assertEqual(word, raw, f"{raw} werd onterecht herschreven naar {word}")
 
     def test_mickey_phonetic_similarity_matches_variants_without_false_merges(self):
         for left, right in (
